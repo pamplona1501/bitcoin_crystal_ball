@@ -1,0 +1,17 @@
+# Local Python environment
+.venv/
+venv/
+
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
+
+# Local Streamlit logs
+streamlit.stdout.log
+streamlit.stderr.log
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
