@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from pathlib import Path
+from datetime import date, timedelta, datetime, timezone
+import sqlite3
 from typing import Any
 
 import numpy as np
@@ -12,7 +14,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 import yfinance as yf
 
-# Bitcoin On-Chain v0.5.0
+# Bitcoin On-Chain Crystal Ball v0.5.9
 # Free-first, local Streamlit app. Explore21 data is CC BY 4.0; attribute source.
 # Balanced Price uses the published BGeometrics metric or a documented derived fallback.
 
@@ -42,6 +44,10 @@ METRICS = {
     "realized_price": {
         "id": "bitcoin-realized-price", "title": "Realized Price", "unit": "usd",
         "description": "Network-wide average cost basis. Explore21 also returns the STH realized price.",
+    },
+    "lth_realized_price": {
+        "id": "bitcoin-lth-realized-price", "title": "LTH Realized Price", "unit": "usd",
+        "description": "Average on-chain acquisition price of UTXOs held for at least 155 days.",
     },
     "supply_profit": {
         "id": "bitcoin-percent-supply-in-profit", "title": "Supply in Profit", "unit": "percent",
@@ -78,7 +84,8 @@ DISPLAY_NAMES = {
     "mvrv": "MVRV Ratio",
     "mvrv_z": "MVRV Z-Score",
     "supply_profit": "Supply in Profit",
-    "realized_price": "Realized Price",
+    "realized_price": "Network Realized Price",
+    "lth_realized_price": "LTH Realized Price",
     "sth_realized_price": "STH Realized Price",
     "realized_cap": "Realized Cap",
     "hashrate": "Hashrate",
@@ -94,6 +101,7 @@ COLUMNS = {
     "mvrv": ["mvrv_ratio"],
     "mvrv_z": ["mvrv_z_score"],
     "realized_price": ["realized_price_usd"],
+    "lth_realized_price": ["lth_realized_price_usd", "lth_realized_price", "long_term_holder_realized_price_usd"],
     "supply_profit": ["percent_supply_in_profit"],
     "puell": ["puell_multiple"],
     "ma_200w": ["ma_200w_usd"],
@@ -158,6 +166,71 @@ def choose_column(frame: pd.DataFrame, candidates: list[str]) -> str | None:
     return numeric[0] if numeric else None
 
 
+@st.cache_data(ttl=12*3600, show_spinner=False)
+def fetch_lth_realized_price(start_date: str) -> tuple[pd.Series, str, str]:
+    """Fetch LTH cost basis from public cohort sources; latest-only fallback is not backfilled."""
+    errors = []
+    # Bitbo documents this five-column response: date, close, overall realized, STH, LTH.
+    try:
+        url = "https://charts.bitbo.io/api/v1/lth-sth-realized-price/"
+        response = requests.get(url, params={"start_date": start_date},
+                                headers={"User-Agent": "Mozilla/5.0 Bitcoin-On-Chain"}, timeout=20)
+        response.raise_for_status()
+        payload = response.json()
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        parsed = []
+        for row in rows:
+            if isinstance(row, (list, tuple)) and len(row) >= 5:
+                parsed.append((pd.to_datetime(row[0], errors="coerce"),
+                               pd.to_numeric(row[4], errors="coerce")))
+            elif isinstance(row, dict):
+                dt = row.get("date") or row.get("timestamp")
+                val = row.get("lth_realized_price") or row.get("lth_realized_price_usd")
+                parsed.append((pd.to_datetime(dt, errors="coerce"), pd.to_numeric(val, errors="coerce")))
+        frame = pd.DataFrame(parsed, columns=["date", "value"]).dropna()
+        if not frame.empty:
+            series = pd.Series(frame["value"].astype(float).to_numpy(),
+                               index=pd.DatetimeIndex(frame["date"]), name="lth_realized_price")
+            series = series[~series.index.duplicated(keep="last")].sort_index()
+            series = series.loc[series.index >= pd.Timestamp(start_date)]
+            if not series.empty and (series > 100).any():
+                return series, "Bitbo · LTH/STH historical API", "https://bitbo.io/api/docs/endpoints/lth-sth-realized-price"
+        errors.append(f"Bitbo API returned no usable LTH series (HTTP {response.status_code})")
+    except Exception as exc:
+        errors.append(f"Bitbo API: {exc}")
+
+    # BGeometrics' LTH chart is real; try alternate documented chart/API slugs.
+    for slug in ("realized_price_lth", "lth-realized-price", "realized-price-lth"):
+        try:
+            series = pd.to_numeric(fetch_bgeometrics_series(slug, start_date), errors="coerce").dropna()
+            if not series.empty and (series > 100).any():
+                series.name = "lth_realized_price"
+                return series, f"BGeometrics · {slug}", "https://charts.bgeometrics.com/lth_realized_price.html"
+        except Exception as exc:
+            errors.append(f"BGeometrics {slug}: {exc}")
+
+    # NodeWitness publishes a dated weekly UTXO snapshot; preserve it as one point only.
+    try:
+        url = "https://nodewitness.com/en/charts/bitcoin-sth-lth-realized-price-chart/"
+        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0 Bitcoin-On-Chain"}, timeout=20)
+        response.raise_for_status()
+        text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", response.text))
+        match = re.search(
+            r"long-term holder realized price is\s*\$([\d,]+(?:\.\d+)?)\s*\(([^)]*?)\s+snapshot",
+            text, re.I)
+        if match:
+            value = float(match.group(1).replace(",", ""))
+            date_match = re.search(r"([A-Za-z]+\s+\d{1,2},\s+\d{4})", match.group(2))
+            observed = pd.to_datetime(date_match.group(1), errors="coerce") if date_match else pd.Timestamp.utcnow().normalize()
+            if value > 100 and pd.notna(observed):
+                series = pd.Series([value], index=[pd.Timestamp(observed).normalize()], name="lth_realized_price")
+                return series, "NodeWitness · latest weekly UTXO snapshot (latest-only)", url
+        errors.append("NodeWitness page did not expose a parsable LTH snapshot")
+    except Exception as exc:
+        errors.append(f"NodeWitness: {exc}")
+    raise ValueError(" | ".join(errors))
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def load_market_data(start_date: str) -> tuple[pd.DataFrame, dict[str, dict[str, Any]], list[str]]:
     parts: list[pd.DataFrame] = []
@@ -174,7 +247,7 @@ def load_market_data(start_date: str) -> tuple[pd.DataFrame, dict[str, dict[str,
         errors.append(f"BTC Price (Yahoo Finance): {exc}")
 
     for key, spec in METRICS.items():
-        if key == "price":
+        if key in ("price", "lth_realized_price"):
             continue
         try:
             frame, payload = fetch_metric(spec["id"], start_date)
@@ -199,7 +272,18 @@ def load_market_data(start_date: str) -> tuple[pd.DataFrame, dict[str, dict[str,
                 sth["sth_realized_price"] = pd.to_numeric(sth.pop("sth_realized_price_usd"), errors="coerce")
                 parts.append(sth.set_index("date"))
         except Exception as exc:
-            errors.append(f'{spec["title"]}: {exc}')
+            if key != "lth_realized_price":
+                errors.append(f'{spec["title"]}: {exc}')
+
+    try:
+        lth, lth_source, lth_url = fetch_lth_realized_price(start_date)
+        parts.append(lth.to_frame("lth_realized_price"))
+        metadata["lth_realized_price"] = {
+            "metric_id": lth_source, "field": "lth_realized_price",
+            "license": "See source terms; cite provider", "chart_url": lth_url,
+        }
+    except Exception as exc:
+        errors.append(f"LTH Realized Price unavailable from verified sources: {exc}")
 
     if not parts:
         return pd.DataFrame(), metadata, errors
@@ -299,6 +383,9 @@ def load_market_data(start_date: str) -> tuple[pd.DataFrame, dict[str, dict[str,
             data["log_band_upper"] = mid * np.exp(2 * sigma)
             data["log_band_lower"] = mid * np.exp(-2 * sigma)
 
+    if {"price", "lth_realized_price"}.issubset(data.columns):
+        data["price_vs_lth_realized"] = data["price"] / data["lth_realized_price"].replace(0, np.nan)
+
     return data, metadata, errors
 
 
@@ -316,6 +403,7 @@ def score_models(data: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series, p
         "puell": 15,
         "mayer_derived": 10,
         "price_vs_200w": 15,
+        "price_vs_lth_realized": 10,
     }
     components: dict[str, pd.Series] = {}
     weights: dict[str, float] = {}
@@ -488,7 +576,7 @@ def fetch_bgeometrics_series(metric_slug: str, start_date: str) -> pd.Series:
         f"https://api.bgeometrics.com/v1/{metric_slug}",
     ]
     errors = []
-    headers = {"User-Agent": "BTC-Cycle-Terminal/0.4.9"}
+    headers = {"User-Agent": "Bitcoin-On-Chain-Crystal-Ball/0.5.9"}
     for url in endpoints:
         try:
             response = requests.get(url, headers=headers, timeout=25)
@@ -586,105 +674,76 @@ def fetch_balanced_price(start_date: str, realized_frame: pd.DataFrame) -> tuple
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_btc_marketcap_and_rank() -> dict[str, Any]:
-    """BTC market cap from CoinGecko and global rank from AssetMarketCap's leaderboard."""
+    """BTC market cap from CoinGecko and global mixed-asset rank from CompaniesMarketCap."""
     result = {"market_cap": None, "crypto_rank": None, "global_rank": None,
               "global_rank_source": None, "as_of": None}
     try:
         r = requests.get(
             "https://api.coingecko.com/api/v3/coins/markets",
             params={"vs_currency":"usd","ids":"bitcoin","price_change_percentage":"24h"},
-            timeout=15, headers={"User-Agent":"Bitcoin-On-Chain/0.5.3"}
-        )
+            timeout=15, headers={"User-Agent":"Bitcoin-On-Chain/0.5.7"})
         r.raise_for_status()
         row = r.json()[0]
         result.update(market_cap=float(row["market_cap"]),
                       crypto_rank=int(row["market_cap_rank"]),
                       as_of=pd.Timestamp.utcnow().strftime("%Y-%m-%d %H:%M UTC"))
-    except Exception:
-        pass
+    except Exception as exc:
+        result["market_cap_error"] = str(exc)
 
-    # The page's rendered table includes the rank as a separate early column;
-    # the previous parser only inspected the first cell (usually a blank star column).
-    for url in ("https://assetmarketcap.com/", "https://assetmarketcap.com/?category=Company"):
-        try:
-            html = requests.get(url, timeout=20,
-                                headers={"User-Agent":"Mozilla/5.0 (compatible; BitcoinOnChain/0.5.2)"}).text
-            tables = pd.read_html(html)
-            found = False
-            for table in tables:
-                if isinstance(table.columns, pd.MultiIndex):
-                    table.columns = [" ".join(str(x) for x in col if str(x) != "nan").strip()
-                                     for col in table.columns]
-                text_cols = [c for c in table.columns if table[c].dtype == object]
-                if not text_cols:
-                    continue
-                mask = table[text_cols].astype(str).apply(
-                    lambda col: col.str.contains(r"Bitcoin|BTC-USD", case=False, regex=True, na=False)
-                ).any(axis=1)
-                if not mask.any():
-                    continue
-                row = table.loc[mask].iloc[0]
-                values = [str(v).strip() for v in row.tolist()]
-                rank_val = None
-                # On the leaderboard the first two cells are UI controls and the third is rank.
-                for candidate in values[:6]:
-                    cleaned = re.sub(r"[,#\s]", "", candidate)
-                    if re.fullmatch(r"\d{1,5}", cleaned):
-                        rank_val = int(cleaned)
+    try:
+        from html.parser import HTMLParser
+        class TableRowParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.in_tr = False
+                self.in_cell = False
+                self.rows = []
+                self.current = []
+                self.cell_text = ""
+            def handle_starttag(self, tag, attrs):
+                if tag == "tr":
+                    self.in_tr, self.current = True, []
+                elif self.in_tr and tag in ("td", "th"):
+                    self.in_cell, self.cell_text = True, ""
+            def handle_data(self, data):
+                if self.in_tr and self.in_cell:
+                    self.cell_text += data
+            def handle_endtag(self, tag):
+                if self.in_tr and tag in ("td", "th") and self.in_cell:
+                    self.current.append(self.cell_text.strip())
+                    self.in_cell = False
+                elif tag == "tr" and self.in_tr:
+                    self.rows.append(self.current)
+                    self.in_tr = False
+
+        url = "https://companiesmarketcap.com/assets-by-market-cap/"
+        response = requests.get(url, timeout=25, headers={
+            "User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36"})
+        response.raise_for_status()
+        parser = TableRowParser()
+        parser.feed(response.text)
+        for cells in parser.rows:
+            row_text = " ".join(cells)
+            if re.search(r"\bBitcoin\b", row_text, re.I) or re.search(r"\bBTC\b", row_text):
+                match = re.match(r"\s*#?\s*(\d{1,5})\b", cells[0] if cells else "")
+                rank_text = match.group(1) if match else None
+                if not rank_text:
+                    prefix = re.split(r"Bitcoin", row_text, maxsplit=1, flags=re.I)[0]
+                    nums = re.findall(r"(?<![A-Za-z])(\d{1,5})(?![A-Za-z])", prefix)
+                    rank_text = nums[-1] if nums else None
+                if rank_text:
+                    rank = int(rank_text)
+                    if 1 <= rank <= 50000:
+                        result["global_rank"] = rank
+                        result["global_rank_source"] = "CompaniesMarketCap · all asset classes"
                         break
-                if rank_val is None:
-                    for col in table.columns:
-                        if any(token in str(col).lower() for token in ("rank", "position")):
-                            cleaned = re.sub(r"[^0-9]", "", str(row[col]))
-                            if cleaned:
-                                rank_val = int(cleaned)
-                                break
-                if rank_val and 1 <= rank_val <= 50000:
-                    result["global_rank"] = rank_val
-                    result["global_rank_source"] = "AssetMarketCap · global assets"
-                    found = True
-                    break
-            if found:
-                break
-        except Exception:
-            continue
-    # Fallback: CoinVictor publishes a mixed global asset ranking.
-    # Only accept a row explicitly matching Bitcoin; never substitute crypto-only rank.
-    if result.get("global_rank") is None:
-        try:
-            page = requests.get(
-                "https://coinvictor.com/data", timeout=20,
-                headers={"User-Agent":"Mozilla/5.0 (compatible; BitcoinOnChain/0.5.4)"}
-            ).text
-            tables = pd.read_html(page)
-            for table in tables:
-                if isinstance(table.columns, pd.MultiIndex):
-                    table.columns = [" ".join(str(x) for x in col if str(x) != "nan").strip()
-                                     for col in table.columns]
-                obj_cols = [c for c in table.columns if table[c].dtype == object]
-                if not obj_cols:
-                    continue
-                mask = table[obj_cols].astype(str).apply(
-                    lambda col: col.str.contains(r"Bitcoin|BTC", case=False, regex=True, na=False)
-                ).any(axis=1)
-                if not mask.any():
-                    continue
-                row = table.loc[mask].iloc[0]
-                rank_value = None
-                for candidate in [str(x).strip() for x in row.tolist()[:6]]:
-                    cleaned = re.sub(r"[^0-9]", "", candidate)
-                    if cleaned and len(cleaned) <= 5 and not re.search(r"bitcoin|btc", candidate, re.I):
-                        rank_value = int(cleaned)
-                        break
-                if rank_value and 1 <= rank_value <= 50000:
-                    result["global_rank"] = rank_value
-                    result["global_rank_source"] = "CoinVictor · mixed global asset ranking"
-                    break
-        except Exception:
-            pass
+        if result["global_rank"] is None:
+            result["global_rank_error"] = "Bitcoin row not found in provider table"
+    except Exception as exc:
+        result["global_rank_error"] = str(exc)
     return result
-
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_live_spot() -> tuple[float | None, str]:
@@ -700,16 +759,18 @@ def fetch_live_spot() -> tuple[float | None, str]:
 
 
 def price_projection(data: pd.DataFrame, score: pd.Series, direction: str,
-                     horizon_weeks: int, current_price: float) -> dict[str, Any]:
-    """Historical analogue price range using completed forward extremes and nearby model scores."""
+                     horizon_weeks: int, current_price: float,
+                     liquidity_anchor: dict[str, float] | None = None) -> dict[str, Any]:
+    """Score-conditioned forward-extreme range, optionally reconciled with the 3M liquidity pool."""
     weekly_price = data["price"].dropna().resample("W-SUN").last().dropna()
     weekly_score = score.reindex(weekly_price.index, method="ffill")
     if len(weekly_price) < 180 or weekly_score.dropna().empty or not np.isfinite(current_price):
-        return {"low":None,"mid":None,"high":None,"n":0,"horizon":horizon_weeks}
+        return {"low":None,"mid":None,"high":None,"n":0,"horizon":horizon_weeks,
+                "adjustment":"insufficient history"}
     prices = weekly_price.to_numpy(dtype=float)
     scores = weekly_score.to_numpy(dtype=float)
     outcomes, analogue_scores = [], []
-    # Exclude incomplete forward windows; this prevents look-ahead leakage.
+    # Only fully observed forward windows are included (no look-ahead leakage).
     for i in range(len(prices)-horizon_weeks):
         if not np.isfinite(prices[i]) or prices[i] <= 0 or not np.isfinite(scores[i]):
             continue
@@ -722,24 +783,46 @@ def price_projection(data: pd.DataFrame, score: pd.Series, direction: str,
             outcomes.append(ratio)
             analogue_scores.append(scores[i])
     if len(outcomes) < 30:
-        return {"low":None,"mid":None,"high":None,"n":len(outcomes),"horizon":horizon_weeks}
+        return {"low":None,"mid":None,"high":None,"n":len(outcomes),"horizon":horizon_weeks,
+                "adjustment":"insufficient analogues"}
     current_score = float(score.dropna().iloc[-1]) if score.notna().any() else np.nan
     arr = np.asarray(outcomes, dtype=float)
     sc = np.asarray(analogue_scores, dtype=float)
     if np.isfinite(current_score):
-        mask = np.abs(sc-current_score) <= 12
+        distance = np.abs(sc-current_score)
+        mask = distance <= 12
         if mask.sum() < 25:
-            mask = np.abs(sc-current_score) <= 22
+            mask = distance <= 22
         if mask.sum() >= 25:
             arr = arr[mask]
         else:
-            arr = arr[np.argsort(np.abs(sc-current_score))[:min(80,len(arr))]]
+            arr = arr[np.argsort(distance)[:min(80,len(arr))]]
     if len(arr) < 20:
-        return {"low":None,"mid":None,"high":None,"n":len(arr),"horizon":horizon_weeks}
-    # Central 30th–70th percentile band: informative without presenting extremes as certainty.
+        return {"low":None,"mid":None,"high":None,"n":len(arr),"horizon":horizon_weeks,
+                "adjustment":"insufficient score-matched analogues"}
+
+    # Central 30th–70th percentile band of forward extremes, conditioned on similar scores.
     q30, q50, q70 = np.quantile(arr, [0.30,0.50,0.70])
-    return {"low":float(current_price*q30),"mid":float(current_price*q50),
-            "high":float(current_price*q70),"n":int(len(arr)),"horizon":horizon_weeks}
+    low, mid, high = (float(current_price*q30), float(current_price*q50),
+                      float(current_price*q70))
+    adjustment = "score-conditioned historical range"
+
+    # A six-month cycle-bottom range should not sit entirely above the lower edge
+    # of the three-month liquidity pool. Use the same spot-price basis and preserve
+    # the ordering of the interval; do not silently substitute one forecast for another.
+    if direction == "bottom" and liquidity_anchor:
+        pool_low = liquidity_anchor.get("lower")
+        pool_mid = liquidity_anchor.get("mid")
+        if pool_low is not None and np.isfinite(pool_low) and pool_low > 0:
+            low = min(low, float(pool_low))
+            adjustment = "reconciled with 3-month liquidity-pool lower edge"
+        if pool_mid is not None and np.isfinite(pool_mid) and pool_mid > 0:
+            mid = min(mid, float(pool_mid))
+        mid = max(mid, low)
+        high = max(high, mid)
+
+    return {"low":low,"mid":mid,"high":high,"n":int(len(arr)),
+            "horizon":horizon_weeks,"adjustment":adjustment}
 
 
 
@@ -790,7 +873,7 @@ def cycle_top_comparison_figure(data: pd.DataFrame):
 def fetch_liquidation_clusters() -> tuple[list[dict],list[dict],str]:
     url="https://api.blockmetric.io/v1/heatmap/BTC"
     r=requests.get(url,params={"tf":"15m","hours":24,"cells":"total","clusters":10},
-        headers={"X-Blockmetric-Access":"public","User-Agent":"BTC-Cycle-Terminal/0.4.9"},timeout=20)
+        headers={"X-Blockmetric-Access":"public","User-Agent":"Bitcoin-On-Chain-Crystal-Ball/0.5.9"},timeout=20)
     r.raise_for_status()
     payload=r.json(); d=payload.get("data",{})
     clusters=d.get("clusters",{}) if isinstance(d,dict) else {}
@@ -968,6 +1051,109 @@ def cycle_comparison_figure(data: pd.DataFrame):
     return fig
 
 
+# Persistent score history (local SQLite file beside app.py).
+# Captures observations while the app is running; it does not fabricate earlier history.
+SCORE_HISTORY_DB = Path(__file__).with_name("bitcoin_onchain_score_history.sqlite3")
+
+
+def record_and_read_score_history(bottom_score: Any, top_score: Any, risk_score: Any) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    values = {
+        "bottom": float(bottom_score) if pd.notna(bottom_score) else None,
+        "top": float(top_score) if pd.notna(top_score) else None,
+        "risk": float(risk_score) if pd.notna(risk_score) else None,
+    }
+    result: dict[str, Any] = {"bottom_year": None, "top_year": None,
+                              "risk_min": None, "risk_max": None,
+                              "first_seen": None}
+    try:
+        with sqlite3.connect(SCORE_HISTORY_DB, timeout=10) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS score_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    observed_at TEXT NOT NULL,
+                    bottom REAL,
+                    top REAL,
+                    risk REAL
+                )
+            """)
+            last = conn.execute(
+                "SELECT observed_at, bottom, top, risk FROM score_snapshots ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+
+            should_insert = last is None
+            if last is not None:
+                try:
+                    last_time = datetime.fromisoformat(last[0])
+                    elapsed = (now - last_time).total_seconds()
+                except Exception:
+                    elapsed = 999999
+                # Save at most once per 5 minutes, but always preserve a newly observed
+                # all-time extreme so a brief spike/dip is not discarded.
+                is_new_extreme = False
+                if values["bottom"] is not None:
+                    old = conn.execute("SELECT MAX(bottom) FROM score_snapshots").fetchone()[0]
+                    is_new_extreme |= old is None or values["bottom"] > old
+                if values["top"] is not None:
+                    old = conn.execute("SELECT MAX(top) FROM score_snapshots").fetchone()[0]
+                    is_new_extreme |= old is None or values["top"] > old
+                if values["risk"] is not None:
+                    lo, hi = conn.execute("SELECT MIN(risk), MAX(risk) FROM score_snapshots").fetchone()
+                    is_new_extreme |= lo is None or values["risk"] < lo or values["risk"] > hi
+                should_insert = elapsed >= 300 or is_new_extreme
+
+            if should_insert and any(v is not None for v in values.values()):
+                conn.execute(
+                    "INSERT INTO score_snapshots (observed_at, bottom, top, risk) VALUES (?, ?, ?, ?)",
+                    (now.isoformat(timespec="seconds"), values["bottom"], values["top"], values["risk"])
+                )
+
+            year_start = datetime(now.year, 1, 1, tzinfo=timezone.utc).isoformat()
+            year_end = datetime(now.year + 1, 1, 1, tzinfo=timezone.utc).isoformat()
+            bottom_row = conn.execute("""
+                SELECT bottom, observed_at FROM score_snapshots
+                WHERE observed_at >= ? AND observed_at < ? AND bottom IS NOT NULL
+                ORDER BY bottom DESC, observed_at ASC LIMIT 1
+            """, (year_start, year_end)).fetchone()
+            top_row = conn.execute("""
+                SELECT top, observed_at FROM score_snapshots
+                WHERE observed_at >= ? AND observed_at < ? AND top IS NOT NULL
+                ORDER BY top DESC, observed_at ASC LIMIT 1
+            """, (year_start, year_end)).fetchone()
+            risk_lo = conn.execute("""
+                SELECT risk, observed_at FROM score_snapshots
+                WHERE risk IS NOT NULL ORDER BY risk ASC, observed_at ASC LIMIT 1
+            """).fetchone()
+            risk_hi = conn.execute("""
+                SELECT risk, observed_at FROM score_snapshots
+                WHERE risk IS NOT NULL ORDER BY risk DESC, observed_at ASC LIMIT 1
+            """).fetchone()
+            first = conn.execute("SELECT MIN(observed_at) FROM score_snapshots").fetchone()[0]
+            result.update(bottom_year=bottom_row, top_year=top_row,
+                          risk_min=risk_lo, risk_max=risk_hi, first_seen=first)
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def current_inclusive_year_high(history_row: Any, current_value: Any) -> tuple[float | None, str]:
+    """Return max(stored calendar-year high, current reading), with an honest timestamp label."""
+    stored_value = float(history_row[0]) if history_row and history_row[0] is not None else None
+    current = float(current_value) if pd.notna(current_value) else None
+    if current is not None and (stored_value is None or current > stored_value):
+        return current, "Current reading"
+    return stored_value, history_date(history_row[1]) if history_row else "No saved observations yet"
+
+
+def history_date(value: str | None) -> str:
+    if not value:
+        return "—"
+    try:
+        return datetime.fromisoformat(value).astimezone().strftime("%d %b %Y")
+    except Exception:
+        return str(value)[:10]
+
+
 # Sidebar controls
 st.sidebar.markdown("## ₿ BITCOIN ON-CHAIN")
 st.sidebar.caption("Bitcoin on-chain & market-cycle analytics")
@@ -982,13 +1168,13 @@ if st.sidebar.button("↻ Refresh data", use_container_width=True):
     st.cache_data.clear()
     st.rerun()
 st.sidebar.markdown("---")
-st.sidebar.caption("Cache: 5 min market data · on-chain series refresh every 6h. Auto refresh updates the dashboard view.")
+st.sidebar.caption("Cache: market / Explore21 5 min · Balanced Price / BGeometrics 6h · global rank 1h. Scores recalculate on every rerun.")
 st.sidebar.caption("All model scores are heuristic historical percentiles, not probabilities.")
 st.sidebar.markdown("---")
 st.sidebar.markdown("**Data source**")
-st.sidebar.caption("Explore21 public API · no key required · CC BY 4.0 · Price: Yahoo Finance BTC-USD · Balanced Price: CoinSentry (direct or derived) · Auto refresh: selectable 15/30 min")
+st.sidebar.caption("Explore21 public API · BTC spot: Yahoo Finance · LTH Realized Price: Explore21/BGeometrics when available · Global rank: CompaniesMarketCap · Auto refresh: 15/30 min")
 
-st.title("₿ Bitcoin On-Chain")
+st.title("₿ Bitcoin On-Chain Crystal Ball")
 st.markdown('<div class="small-muted">Overview · Bottom signals · Top signals · Risk model · Technical cycle · Network</div>',
             unsafe_allow_html=True)
 
@@ -1018,19 +1204,33 @@ if data.empty or "price" not in data.columns:
     st.stop()
 
 data = data.dropna(how="all")
+display_price = live_spot if live_spot is not None else data["price"].dropna().iloc[-1]
+# Refresh spot-sensitive ratios on every rerun without pretending daily on-chain
+# feeds or completed-candle RSI are intraday data.
+if live_spot is not None and pd.notna(live_spot):
+    last_price_date = data["price"].dropna().index[-1]
+    data.loc[last_price_date, "price"] = float(live_spot)
+    if "ma_200d" in data and pd.notna(data.loc[last_price_date, "ma_200d"]):
+        data.loc[last_price_date, "mayer_derived"] = float(live_spot) / float(data.loc[last_price_date, "ma_200d"])
+    if "ma_200w" in data and pd.notna(data.loc[last_price_date, "ma_200w"]):
+        data.loc[last_price_date, "price_vs_200w"] = float(live_spot) / float(data.loc[last_price_date, "ma_200w"])
+    if "lth_realized_price" in data:
+        lth_last = data["lth_realized_price"].dropna()
+        data.loc[last_price_date, "price_vs_lth_realized"] = float(live_spot) / float(lth_last.iloc[-1]) if not lth_last.empty else np.nan
+
 latest = data.iloc[-1]
 last_date = data.index[-1]
 bottom, top, risk, components = score_models(data)
 cycle_bottom_score, cycle_top_score = expanded_cycle_scores(data, bottom, top)
-display_price = live_spot if live_spot is not None else latest.get("price")
 
 b_now = bottom.dropna().iloc[-1] if bottom.notna().any() else np.nan
 t_now = top.dropna().iloc[-1] if top.notna().any() else np.nan
 r_now = risk.dropna().iloc[-1] if risk.notna().any() else np.nan
 risk_name, risk_color = regime(r_now)
 risk_action, action_color = regime_action(r_now)
+score_history = record_and_read_score_history(b_now, t_now, r_now)
 
-tabs = st.tabs(["Overview", "Market Bottom", "Market Top", "Risk Metric", "Cycle Comparison Bottom", "Cycle Comparison Top", "Support & Resistance", "Technical", "Network & Holders", "Data & Methodology"])
+tabs = st.tabs(["Overview", "Market Bottom", "Market Top", "Risk Metric", "Cycle Comparison Bottom", "Cycle Comparison Top", "Support & Resistance", "Technical", "Network & Holders"])
 
 # OVERVIEW
 with tabs[0]:
@@ -1098,8 +1298,14 @@ with tabs[0]:
 with tabs[1]:
     st.subheader("Market Bottom Signals")
     st.caption("Focus: historically depressed valuation, holder losses and miner stress. A signal is context, not a confirmed bottom.")
-    st.metric("Bottom Score", f"{b_now:.0f}/100" if pd.notna(b_now) else "—",
-              help="Higher means more of the available indicators are in their own lower historical percentiles.")
+    bottom_current_col, bottom_history_col = st.columns([1.15, 1])
+    bottom_current_col.metric("Bottom Score", f"{b_now:.1f}/100" if pd.notna(b_now) else "—",
+                              help="Higher means more of the available indicators are in their own lower historical percentiles.")
+    year_bottom = score_history.get("bottom_year")
+    bottom_high_value, bottom_high_date = current_inclusive_year_high(year_bottom, b_now)
+    bottom_history_col.metric(f"Highest Bottom Score · {datetime.now().year}",
+                              f"{bottom_high_value:.1f}/100" if bottom_high_value is not None else "Collecting…",
+                              bottom_high_date)
     bottom_items = [
         ("mvrv_z", "MVRV Z-Score", "number", "Lower historical readings have often appeared during deep bear-market conditions."),
         ("mvrv", "MVRV Ratio", "multiple", "Below or near 1 indicates market value near/below aggregate realized value."),
@@ -1133,8 +1339,14 @@ with tabs[1]:
 with tabs[2]:
     st.subheader("Market Top Signals")
     st.caption("Focus: elevated valuation, broad unrealized profits and overheated cycle momentum.")
-    st.metric("Top Score", f"{t_now:.0f}/100" if pd.notna(t_now) else "—",
-              help="Higher means more of the available indicators are in their own upper historical percentiles.")
+    top_current_col, top_history_col = st.columns([1.15, 1])
+    top_current_col.metric("Top Score", f"{t_now:.1f}/100" if pd.notna(t_now) else "—",
+                           help="Higher means more of the available indicators are in their own upper historical percentiles.")
+    year_top = score_history.get("top_year")
+    top_high_value, top_high_date = current_inclusive_year_high(year_top, t_now)
+    top_history_col.metric(f"Highest Top Score · {datetime.now().year}",
+                           f"{top_high_value:.1f}/100" if top_high_value is not None else "Collecting…",
+                           top_high_date)
     top_items = [
         ("mvrv", "MVRV Ratio", "multiple"),
         ("mvrv_z", "MVRV Z-Score", "number"),
@@ -1185,6 +1397,19 @@ with tabs[3]:
     st.subheader("BTC Risk Metric")
     st.caption(f"Transparent, reproducible heuristic model. Current regime: {risk_name} · {risk_action}. Not the proprietary Into The Cryptoverse metric.")
     st.metric("Risk Metric Score", f"{r_now:.1f}/100" if pd.notna(r_now) else "—", f"{risk_name} · {risk_action}")
+    if score_history.get("error"):
+        st.warning(f"Could not save score history locally: {score_history['error']}")
+    lth_value = latest.get("lth_realized_price", np.nan)
+    lth_gap = ((float(display_price) / float(lth_value)) - 1) * 100 if pd.notna(lth_value) and float(lth_value) > 0 else np.nan
+    lth_col1, lth_col2 = st.columns(2)
+    lth_col1.metric("LTH Realized Price", fmt(lth_value, "usd"))
+    lth_col2.metric("BTC vs LTH Cost Basis", f"{lth_gap:+.1f}%" if pd.notna(lth_gap) else "N/D",
+                    help="Spot premium/discount versus the average cost basis of long-term holders (UTXOs aged 155+ days).")
+    if pd.notna(lth_value):
+        st.caption("LTH Realized Price uses a 155-day holder-age threshold. It is an on-chain cohort cost basis, not a guaranteed support level.")
+    st.plotly_chart(line_chart(data, "lth_realized_price", "LTH Realized Price (USD)", "USD",
+                               overlays=[("price", "BTC Spot / Daily", "#f8fafc")]),
+                    use_container_width=True, key="btc_plotly_21")
     st.markdown("#### Current component percentiles")
     if not components.empty:
         latest_components = components.dropna(how="all").iloc[-1]
@@ -1196,9 +1421,21 @@ with tabs[3]:
                                overlays=[("bottom", "Bottom Score", "#36b37e"),
                                          ("top", "Top Score", "#e89a52")]),
                     use_container_width=True, key="btc_plotly_09")
+    st.markdown("#### Historical Risk Metric extremes")
+    rr1, rr2 = st.columns(2)
+    risk_low = score_history.get("risk_min")
+    risk_high = score_history.get("risk_max")
+    rr1.metric("Lowest Risk Metric · since installation",
+               f"{risk_low[0]:.1f}/100" if risk_low else "Collecting…",
+               history_date(risk_low[1]) if risk_low else "No saved observations yet")
+    rr2.metric("Highest Risk Metric · since installation",
+               f"{risk_high[0]:.1f}/100" if risk_high else "Collecting…",
+               history_date(risk_high[1]) if risk_high else "No saved observations yet")
+    if score_history.get("first_seen"):
+        st.caption(f"Local score history starts on {history_date(score_history['first_seen'])}. Stored locally in bitcoin_onchain_score_history.sqlite3.")
     st.markdown("""
     **Current model design**
-    - Inputs: MVRV Z-Score, MVRV, Supply in Profit, Puell Multiple, Mayer Multiple and Price / 200W MA.
+    - Inputs: MVRV Z-Score, MVRV, Supply in Profit, Puell Multiple, Mayer Multiple, Price / 200W MA and Price / LTH Realized Price (when history is available).
     - Each input is converted to an expanding historical percentile (minimum 180 observations).
     - Bottom Score: weighted inverse percentile (higher = more bottom-like).
     - Top Score: weighted percentile (higher = more top-like).
@@ -1206,21 +1443,40 @@ with tabs[3]:
 
     Weights before normalization: MVRV Z 25%, MVRV 15%, Supply in Profit 20%,
     Puell 15%, Mayer 10%, Price/200W 15%. Missing inputs are excluded and
-    remaining weights are renormalized.
+    remaining weights are renormalized. Price / LTH Realized Price has a 10% base weight when the history is available.
     """)
     st.warning("The score is not a calibrated probability, price target, or buy/sell instruction. Correlated metrics can reinforce the same underlying signal.")
+
+def rsi_state(value: Any) -> tuple[str, str]:
+    """Classic RSI zones: <=30 oversold, >=70 overbought, otherwise neutral."""
+    if value is None or pd.isna(value):
+        return "Unavailable", "#8b949e"
+    value = float(value)
+    if value <= 30:
+        return "OVERSOLD", "#36b37e"
+    if value >= 70:
+        return "OVERBOUGHT", "#e05b67"
+    return "NEUTRAL", "#d6b84c"
+
 
 # TECHNICAL
 with tabs[7]:
     st.subheader("Technical & Cycle Indicators")
     tech_cols = st.columns(4)
-    for col, label, key, unit in [
-        (tech_cols[0], "Weekly RSI (14)", "rsi_weekly", "number"),
-        (tech_cols[1], "Daily RSI (14)", "rsi_daily", "number"),
-        (tech_cols[2], "Pi Cycle Ratio", "pi_cycle_ratio", "multiple"),
-        (tech_cols[3], "Price / 200W MA", "price_vs_200w", "multiple"),
+    for col, label, key in [
+        (tech_cols[0], "Weekly RSI (14)", "rsi_weekly"),
+        (tech_cols[1], "Daily RSI (14)", "rsi_daily"),
     ]:
-        col.metric(label, fmt(latest.get(key), unit))
+        value = latest.get(key)
+        state_label, state_color = rsi_state(value)
+        col.metric(label, fmt(value, "number"))
+        col.markdown(
+            f"<div style='margin-top:-10px;color:{state_color};font-size:0.78rem;font-weight:700'>● {state_label}</div>",
+            unsafe_allow_html=True
+        )
+    tech_cols[2].metric("Pi Cycle Ratio", fmt(latest.get("pi_cycle_ratio"), "multiple"))
+    tech_cols[3].metric("Price / 200W MA", fmt(latest.get("price_vs_200w"), "multiple"))
+    st.caption("RSI zones: Oversold ≤ 30 · Neutral 30–70 · Overbought ≥ 70. Daily RSI uses the latest daily close; weekly RSI updates with the latest completed weekly candle.")
     st.plotly_chart(line_chart(data, "price", "BTC Price & 200W Moving Average", "USD",
                                overlays=[("ma_200w", "200W MA", "#36b37e")], log_y=True),
                     use_container_width=True, key="btc_plotly_10")
@@ -1266,59 +1522,22 @@ with tabs[8]:
     n1.metric("Bitcoin Market Cap", mc_display)
     global_rank_text = f"#{marketcap_info['global_rank']}" if marketcap_info.get("global_rank") else "N/D"
     n2.metric("Global Asset Rank", global_rank_text,
-              help="Ranking among global assets covered by AssetMarketCap, including companies, metals and cryptocurrencies.")
-    st.caption("Bitcoin market cap: CoinGecko. Global rank: AssetMarketCap global leaderboard (all asset classes). Crypto-only rank has been removed.")
-    st.markdown("[Open global asset ranking source](https://assetmarketcap.com/)")
-    bp_col, rp_col, sth_col = st.columns(3)
+              help="Ranking among public companies, precious metals, cryptocurrencies and ETFs on CompaniesMarketCap.")
+    st.caption(f"Bitcoin market cap: CoinGecko. Global rank: {marketcap_info.get('global_rank_source') or 'CompaniesMarketCap (unavailable)'}; this mixed-asset rank updates with the provider.")
+    st.markdown("[Open global asset ranking source](https://companiesmarketcap.com/assets-by-market-cap/)")
+    bp_col, rp_col, sth_col, lth_col = st.columns(4)
     bp_col.metric("Balanced Price", fmt(latest.get("balanced_price"), "usd"))
     rp_col.metric("Network Realized Price", fmt(latest.get("realized_price"), "usd"))
     sth_col.metric("STH Realized Price", fmt(latest.get("sth_realized_price"), "usd"))
-    st.caption("Balanced Price is the latest published daily value from CoinSentry, sourced from its own Bitcoin node; history is not backfilled from a single reading.")
-    st.markdown("[Balanced Price source & methodology](https://coinsentry.app/indicators/bitcoin-balanced-price)")
+    lth_col.metric("LTH Realized Price", fmt(latest.get("lth_realized_price"), "usd"))
+    st.caption("Balanced Price: CoinSentry. LTH: source shown below; NodeWitness fallback is a dated weekly UTXO snapshot, not a reconstructed daily history.")
+    st.markdown("[Balanced Price source](https://coinsentry.app/indicators/bitcoin-balanced-price) · [LTH methodology](https://nodewitness.com/en/charts/bitcoin-sth-lth-realized-price-chart/)")
     st.plotly_chart(line_chart(data, "realized_price", "Realized Price & STH Realized Price", "USD",
                                overlays=[("sth_realized_price", "STH Realized Price", "#e89a52")]),
                     use_container_width=True, key="btc_plotly_14")
-    st.info("Next data additions: LTH supply / HODL waves, SOPR & aSOPR, LTH-SOPR, exchange netflows, hash rate and difficulty. These will be enabled only after matching each series to a documented provider field.")
-
-# DATA & METHODOLOGY
-with tabs[9]:
-    st.subheader("Data Sources & Methodology")
-    st.markdown(f"**Primary source:** [Explore21 public Bitcoin API](https://charts.explore21.com/data)  \n**Attribution:** {ATTRIBUTION}")
-    st.markdown("""
-    **Refresh behaviour**
-    - The sidebar allows automatic reruns every 15 minutes, every 30 minutes, or Off.
-    - BTC spot uses a 5-minute Yahoo Finance snapshot when available; the chart history remains daily. BTC market cap and crypto rank use CoinGecko; global-asset rank is sourced from AssetMarketCap when its table is accessible.
-    - Market and mapped metric responses are cached for 5 minutes. Balanced Price daily JSON reading is cached for 6 hours because they update daily.
-    - Automatic refresh reruns the dashboard; it does not force a refresh of data still inside its cache window. Use Refresh data to clear the cache.
-
-    **Coverage and limitations**
-    - Balanced Price is read from CoinSentry's public daily JSON endpoint, which publishes its own full-node-derived reading. It is displayed as a latest daily value; no historical series is fabricated.
-    - Explore21's realized-price response includes the network realized price and STH realized price.
-    - Weekly RSI, daily RSI, Pi Cycle ratio, Golden Ratio reference lines, Bull Market Support Band and log-linear channel are calculated locally from daily BTC closes.
-    - Pi Cycle ratio is 111-day SMA divided by 2 × 350-day SMA. Values near 1 indicate convergence; this is a historical heuristic.
-    - Golden Ratio levels are multiples of the 350-day SMA, not a prediction.
-    - The log-linear channel is a descriptive regression fitted to the selected time window.
-    """)
-    if metadata:
-        st.markdown("#### Loaded metric endpoints")
-        rows = []
-        for key, meta in metadata.items():
-            rows.append({
-                "Metric": METRICS[key]["title"],
-                "Endpoint ID": meta["metric_id"],
-                "Field": meta["field"],
-                "As-of block": meta.get("as_of_block"),
-                "Chart": meta.get("chart_url") or "",
-            })
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    if errors:
-        st.markdown("#### Data warnings")
-        for err in errors:
-            st.warning(err)
-    st.caption(f"Balanced Price source status: {balanced_source}")
-    if balanced_error:
-        st.warning(f"Balanced Price indisponível: {balanced_error}")
-    st.markdown("[Explore21 data licence & FAQ](https://charts.explore21.com/faq) · [BGeometrics API (other metrics)](https://bgeometrics.com/api/) · [Balanced Price methodology](https://coinsentry.app/indicators/bitcoin-balanced-price)")
+    lth_meta = metadata.get("lth_realized_price", {})
+    if lth_meta.get("metric_id"):
+        st.caption(f"LTH source: {lth_meta['metric_id']} · {lth_meta.get('chart_url', '')}")
 
 st.caption(f"Latest loaded date: {last_date.date()} · Refresh: {refresh_label} · {live_source} · {ATTRIBUTION}")
 
@@ -1342,13 +1561,37 @@ with tabs[4]:
     st.plotly_chart(cycle_comparison_figure(data), use_container_width=True, key="btc_plotly_16")
     st.caption("Os ciclos são alinhados pelo respetivo mínimo de referência e o preço é normalizado para 100 nesse dia. 2020 é um mínimo de choque intermédio, não necessariamente um fundo macro do ciclo.")
     st.markdown("#### Estimated future bottom price range")
-    bottom_projection = price_projection(data, bottom, "bottom", 26, float(display_price))
+    # Shared 3-month liquidity scenario: its lower edge is a constraint/reference
+    # for the longer six-month cycle-bottom estimate.
+    bottom_liquidity = forward_liquidity_ranges(data, float(display_price))
+    bottom_pool_anchor = None
+    if not bottom_liquidity.empty:
+        pool_3m = bottom_liquidity.loc[bottom_liquidity["Horizon"] == "Next 3 months"]
+        if not pool_3m.empty and pd.notna(pool_3m.iloc[0]["Lower pool"]):
+            bottom_pool_anchor = {
+                "lower": float(pool_3m.iloc[0]["Lower pool"]),
+                "mid": float(pool_3m.iloc[0]["Midpoint"]),
+            }
+    bottom_projection = price_projection(
+        data, bottom, "bottom", 26, float(display_price),
+        liquidity_anchor=bottom_pool_anchor
+    )
     if bottom_projection["low"] is not None:
         p1,p2,p3=st.columns(3)
         p1.metric("Bottom range · lower",fmt(bottom_projection["low"],"usd"))
         p2.metric("Central estimate",fmt(bottom_projection["mid"],"usd"))
         p3.metric("Bottom range · upper",fmt(bottom_projection["high"],"usd"))
-        st.caption(f"Estimated horizon: next 6 months · {bottom_projection['n']} historical analogues · central 30th–70th percentile of subsequent 26-week lows, conditioned on similar Bottom Scores.")
+        st.caption(
+            f"Estimated horizon: next 6 months · {bottom_projection['n']} completed historical analogues · "
+            "central 30th–70th percentile of subsequent 26-week lows, conditioned on similar Bottom Scores. "
+            f"Range consistency: {bottom_projection.get('adjustment','score-conditioned range')}."
+        )
+        if bottom_pool_anchor:
+            st.caption(
+                f"Cross-check: 3-month suggested pool lower edge {fmt(bottom_pool_anchor['lower'],'usd')} "
+                f"and midpoint {fmt(bottom_pool_anchor['mid'],'usd')}. The 6-month bottom range is "
+                "constrained so its lower/central estimates do not contradict that nearer-term liquidity scenario."
+            )
     else:
         st.info("Insufficient completed historical analogues to produce a bottom price range.")
     st.warning("A percentagem acompanha o Bottom Composite (0–100); é um indicador de condição do ciclo, não uma probabilidade estatística calibrada nem confirmação de fundo.")

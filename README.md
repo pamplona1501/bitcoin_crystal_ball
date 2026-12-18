@@ -1,22 +1,29 @@
-# Bitcoin On-Chain v0.5.4
+# ₿ Bitcoin On-Chain Crystal Ball — v0.5.9
 
-## Alterações
-- Overview: Bottom Score fica verde quando >80; abaixo ou igual a 80 mantém a cor normal.
-- Overview: Top Score fica vermelho quando >80; abaixo ou igual a 80 mantém a cor normal.
-- Overview: Risk Metric segue o esquema do painel:
-  - 0–20 Very Low: verde
-  - 20–40 Low: verde claro
-  - 40–60 Moderate: amarelo
-  - 60–80 High: laranja
-  - 80–100 Extreme: vermelho
-- As regras de cor são aplicadas apenas aos cartões da aba Overview.
-- Global Asset Rank: mantida AssetMarketCap como fonte primária e adicionada uma tentativa de fallback para a tabela mista global da CoinVictor. Só aceita linhas identificadas como Bitcoin e não usa o ranking cripto como substituto.
+Based on the working v0.5.8 release. This release intentionally keeps existing data connectors,
+tabs, indicators, refresh behavior, and visual design unchanged except for the title and
+the forecast consistency update below.
 
-## Instalação
-```bash
-python -m pip install -r requirements.txt
-streamlit run app.py
-```
+## Forecast consistency update
+- The six-month Bottom range remains a score-conditioned distribution of fully observed
+  historical 26-week forward lows (30th/50th/70th percentiles).
+- The Cycle Comparison Bottom tab now also computes the same three-month Suggested Liquidity Pool
+  used in Support & Resistance.
+- The six-month Bottom range is reconciled with the three-month pool: its lower estimate cannot
+  remain above the nearer-term pool's lower edge, and its central estimate cannot remain above
+  the pool midpoint. The interval ordering is preserved.
+- The UI explains when this cross-check was applied and displays the actual 3-month pool reference.
+- Top range remains a forward 52-week score-conditioned historical analogue range; no artificial
+  claim is made that a top is near.
 
-## Validação
-Compilação Python e auditoria estática realizadas. A posição global depende de uma das tabelas públicas estar acessível e manter a estrutura legível; quando nenhuma fonte responder, o cartão permanece N/D em vez de mostrar uma posição sem validação.
+This is a consistency constraint between two distinct horizons, not a guarantee or calibrated
+probability. The liquidity pool describes a historical volatility-conditioned path range;
+the cycle bottom estimate describes future weekly lows conditioned on similar Bottom Scores.
+
+## Run locally
+1. Extract the folder.
+2. Keep `bitcoin_onchain_score_history.sqlite3` beside `app.py` to preserve local score history.
+3. Run `run_windows.bat` (Windows) or `run_mac_linux.sh` (macOS/Linux).
+
+Python compilation and unique Plotly chart keys were validated. Live API behavior still depends
+on external providers and the user's network.
