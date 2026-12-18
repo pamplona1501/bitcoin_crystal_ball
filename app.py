@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import requests
 import re
 import streamlit as st
@@ -637,6 +638,61 @@ def score_models(data: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series, p
     bottom = bottom.where(enough)
     risk = risk.where(enough)
     return bottom, top, risk, comp
+
+
+def calculate_price_trend_risk(
+    price_history: pd.DataFrame,
+    current_price: float | None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Apply the Bitcoin-Risk-Metric-V2 price/SMA formula to BTC daily closes."""
+    empty_history = pd.DataFrame(columns=["price", "ma_374", "preavg", "risk"])
+    empty_levels = pd.DataFrame(columns=["Risk Level", "Model-implied BTC Price"])
+    if price_history.empty or "price" not in price_history.columns:
+        return empty_history, empty_levels
+
+    close = pd.to_numeric(price_history["price"], errors="coerce").dropna()
+    if close.empty:
+        return empty_history, empty_levels
+    close.index = pd.to_datetime(close.index, utc=True, errors="coerce").tz_convert(None).normalize()
+    close = close[~close.index.isna()]
+    close = close[close > 0].groupby(level=0).last().sort_index()
+    if close.empty:
+        return empty_history, empty_levels
+
+    # Match the source model's latest-price update while avoiding a duplicate
+    # daily observation when Yahoo already has a row for today.
+    if current_price is not None and np.isfinite(float(current_price)) and float(current_price) > 0:
+        today_utc = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+        close.loc[today_utc] = float(current_price)
+        close = close.sort_index()
+
+    ma_374 = close.rolling(374, min_periods=1).mean()
+    row_index = np.arange(len(close), dtype=float)
+    preavg = (np.log(close) - np.log(ma_374)) * np.power(row_index, 0.395)
+    running_min = preavg.cummin()
+    running_max = preavg.cummax()
+    spread = (running_max - running_min).replace(0, np.nan)
+    risk = ((preavg - running_min) / spread).clip(0, 1)
+    history = pd.DataFrame({"price": close, "ma_374": ma_374, "preavg": preavg, "risk": risk})
+
+    latest_index = float(len(history) - 1)
+    index_factor = latest_index ** 0.395
+    if index_factor <= 0 or not np.isfinite(index_factor):
+        return history, empty_levels
+
+    lo = float(running_min.iloc[-1])
+    hi = float(running_max.iloc[-1])
+    latest_ma = float(ma_374.iloc[-1])
+    levels = np.arange(0.0, 1.0, 0.1)
+    implied_prices = [
+        float(np.exp((lo + level * (hi - lo)) / index_factor + np.log(latest_ma)))
+        for level in levels
+    ]
+    price_levels = pd.DataFrame({
+        "Risk Level": np.round(levels, 1),
+        "Model-implied BTC Price": np.round(implied_prices).astype(int),
+    })
+    return history, price_levels
 
 
 
@@ -1860,7 +1916,7 @@ risk_name, risk_color = regime(r_now)
 risk_action, action_color = regime_action(r_now)
 score_history = record_and_read_score_history(b_now, t_now, r_now)
 
-tabs = st.tabs(["Overview", "Market Bottom", "Market Top", "Risk Metric", "Cycle Comparison Bottom", "Cycle Comparison Top", "Support & Resistance", "Technical", "Network & Holders", "Cycle Forecast"])
+tabs = st.tabs(["Overview", "Market Bottom", "Market Top", "Risk Metric", "Price Trend Risk", "Cycle Comparison Bottom", "Cycle Comparison Top", "Support & Resistance", "Technical", "Network & Holders", "Cycle Forecast"])
 
 # OVERVIEW
 with tabs[0]:
@@ -2111,6 +2167,119 @@ with tabs[3]:
     """)
     st.warning("The score is not a calibrated probability, price target, or buy/sell recommendation. Correlated indicators may reinforce the same underlying signal.")
 
+# PRICE TREND RISK — port of Bitcoin-Risk-Metric-V2's price/SMA model
+with tabs[4]:
+    st.subheader("Price Trend Risk")
+    st.caption("A separate price-trend model based on BTC's distance from its 374-day moving average. It does not replace the existing on-chain Risk Metric.")
+    try:
+        trend_source = fetch_yahoo_ohlcv("2010-01-01")
+        trend_history, trend_price_levels = calculate_price_trend_risk(trend_source, display_price)
+    except Exception as exc:
+        trend_history = pd.DataFrame(columns=["price", "ma_374", "preavg", "risk"])
+        trend_price_levels = pd.DataFrame(columns=["Risk Level", "Model-implied BTC Price"])
+        st.error(f"Could not load the full BTC price history for Price Trend Risk: {exc}")
+
+    if trend_history.empty or trend_history["risk"].dropna().empty:
+        st.info("Price Trend Risk needs a longer BTC price history to calculate its running range.")
+    else:
+        current_trend = trend_history.dropna(subset=["risk"]).iloc[-1]
+        current_trend_risk = float(current_trend["risk"])
+        trend_cols = st.columns(3)
+        trend_cols[0].metric("Price Trend Risk", f"{current_trend_risk:.3f}",
+                             help="Normalized 0–1 score. A higher reading means price is more extended relative to its 374-day moving average and historical range.")
+        trend_cols[1].metric("374-day Moving Average", fmt(current_trend["ma_374"], "usd"))
+        trend_cols[2].metric("BTC Price Used", fmt(current_trend["price"], "usd"))
+
+        # Match the source project's display window: keep the first 1,001
+        # observations in the normalization, but omit them from both charts.
+        trend_plot = trend_history.iloc[1001:].copy()
+        if trend_plot.empty:
+            trend_plot = trend_history.copy()
+        chart_data = trend_plot.resample("W-SUN").last().dropna(subset=["price", "risk"])
+
+        overlay_fig = make_subplots(specs=[[{"secondary_y": True}]])
+        for i in range(5, 0, -1):
+            overlay_fig.add_hrect(
+                y0=(i - 1) * 0.1, y1=i * 0.1,
+                fillcolor="#36b37e", opacity=0.2 + (6 - i) * 0.05,
+                line_width=0, secondary_y=True,
+            )
+        for i in range(6, 10):
+            overlay_fig.add_hrect(
+                y0=i * 0.1, y1=(i + 1) * 0.1,
+                fillcolor="#dc6666", opacity=0.2 + (i - 5) * 0.1,
+                line_width=0, secondary_y=True,
+            )
+        overlay_fig.add_trace(
+            go.Scatter(x=chart_data.index, y=chart_data["price"], name="BTC Price",
+                       line=dict(color="#e4c45c", width=1.8)),
+            secondary_y=False,
+        )
+        overlay_fig.add_trace(
+            go.Scatter(x=chart_data.index, y=chart_data["risk"], name="Price Trend Risk",
+                       line=dict(color="#f8fafc", width=1.8)),
+            secondary_y=True,
+        )
+        overlay_fig.update_layout(
+            template="plotly_dark", title="BTC Price and Price Trend Risk",
+            height=430, paper_bgcolor="#0b1220", plot_bgcolor="#0b1220",
+            margin=dict(l=12, r=12, t=42, b=12), hovermode="x unified",
+        )
+        overlay_fig.update_yaxes(title_text="BTC price (USD)", type="log", secondary_y=False)
+        overlay_fig.update_yaxes(title_text="Risk (0–1)", range=[0, 1], tick0=0, dtick=0.1, secondary_y=True)
+        st.plotly_chart(overlay_fig, use_container_width=True, key="btc_price_trend_risk_overlay")
+
+        scatter_fig = go.Figure(go.Scatter(
+            x=chart_data.index, y=chart_data["price"], mode="markers", name="BTC Price",
+            marker=dict(
+                size=5, opacity=0.85, color=chart_data["risk"], colorscale="Jet",
+                cmin=0, cmax=1, colorbar=dict(title="Risk"),
+            ),
+            hovertemplate="%{x|%Y-%m-%d}<br>BTC: $%{y:,.0f}<br>Risk: %{marker.color:.3f}<extra></extra>",
+        ))
+        scatter_fig.update_layout(
+            template="plotly_dark", title="BTC Price Colored by Price Trend Risk",
+            height=430, paper_bgcolor="#0b1220", plot_bgcolor="#0b1220",
+            margin=dict(l=12, r=12, t=42, b=12),
+        )
+        scatter_fig.update_yaxes(title="BTC price (USD)", type="log")
+        st.plotly_chart(scatter_fig, use_container_width=True, key="btc_price_trend_risk_scatter")
+
+        st.markdown("#### Model-implied BTC prices by risk level")
+        if not trend_price_levels.empty:
+            level_view = trend_price_levels.copy()
+            level_view["Risk Level"] = level_view["Risk Level"].map(lambda v: f"{v:.1f}")
+            level_view["Model-implied BTC Price"] = level_view["Model-implied BTC Price"].map(lambda v: f"${v:,.0f}")
+            st.dataframe(level_view, use_container_width=True, hide_index=True)
+            st.caption("These prices invert the current model equation at risk levels 0.0–0.9, using the latest 374-day average and historical running extrema. They are sensitivity levels, not forecasts or price targets.")
+        else:
+            st.info("Not enough valid history to calculate the risk-level price table.")
+
+        st.markdown("#### How this Risk Metric is calculated")
+        st.markdown(
+            "Using daily BTC prices, the model first calculates the 374-observation moving average. "
+            "For each daily row *i*, it computes `Preavg = (ln(price) − ln(MA₃₇₄)) × i^0.395`. "
+            "It then maps Preavg to a 0–1 range using the running minimum and maximum observed up to that date: "
+            "`Risk = (Preavg − running_min) / (running_max − running_min)`. "
+            "The price table solves this same equation for selected risk levels using the latest moving average and running extrema."
+        )
+        st.markdown("#### How it differs from the existing Risk Metric")
+        st.markdown(
+            "The existing Risk Metric uses expanding percentiles for seven inputs, weighted before renormalization: "
+            "MVRV Z-Score (25%), MVRV (15%), Supply in Profit (20%), Puell Multiple (15%), Mayer Multiple (10%), "
+            "Price / 200-week MA (15%), and Price / LTH Realized Price (10%). Its Bottom Score is the inverse of its Top Score, "
+            "so the stated 75% Top + 25% inverse-Bottom baseline algebraically reduces to the Top Score. When available, "
+            "the baseline is blended 85/15 with the Fear & Greed percentile, then 85/15 with the point-in-time fair-value percentile. "
+            "Price Trend Risk uses only BTC price, a 374-day moving average, elapsed row count, and historical running extrema; "
+            "it has no on-chain or sentiment inputs. Both are normalized to 0–1, but that shared scale does not make their values equivalent."
+        )
+        st.info(
+            "This tab uses the full BTC-USD daily history available through Yahoo Finance, already used elsewhere in this app, "
+            "and the latest available spot price. The source BtcRiskMetricV2 project uses Nasdaq Data Link's BCHAIN/MKPRU series, "
+            "so differences in provider data and history coverage can produce different readings. The first 1,001 observations are "
+            "retained for calculation but omitted from the charts, following that project's display behavior."
+        )
+
 def rsi_state(value: Any) -> tuple[str, str]:
     """Classic RSI zones: <=30 oversold, >=70 overbought, otherwise neutral."""
     if value is None or pd.isna(value):
@@ -2124,7 +2293,7 @@ def rsi_state(value: Any) -> tuple[str, str]:
 
 
 # TECHNICAL
-with tabs[7]:
+with tabs[8]:
     st.subheader("Technical & Cycle Indicators")
     tech_cols = st.columns(4)
     for col, label, key in [
@@ -2215,7 +2384,7 @@ with tabs[7]:
         st.caption("This regression is refitted to the selected history window. It is not a canonical or fixed Power Law model.")
 
 # NETWORK & HOLDERS
-with tabs[8]:
+with tabs[9]:
     st.subheader("Network & Holder Behaviour")
     st.caption("Some network metrics are not included in the initial Explore21 mapping. They will be connected after confirming the current catalogue IDs.")
     n1, n2 = st.columns(2)
@@ -2283,7 +2452,7 @@ st.caption(f"Latest loaded date: {last_date.date()} · Refresh: {refresh_label} 
 
 
 # CYCLE COMPARISON — bottom
-with tabs[4]:
+with tabs[5]:
     st.subheader("Cycle Comparison Bottom")
     st.caption("Historical cycle overlays and a bottom likelihood proxy aligned to the current composite score.")
     probability, sample_n, current_score = historical_bottom_probability(data, bottom)
@@ -2334,7 +2503,7 @@ with tabs[4]:
         st.info("Insufficient completed historical analogues to produce a bottom price range.")
     st.warning("The percentage follows the Bottom Composite (0–100); it is a cycle-condition indicator, not a calibrated statistical probability or confirmation of a bottom.")
 
-with tabs[5]:
+with tabs[6]:
     st.subheader("Cycle Comparison Top")
     st.caption("Compares cycle tops and presents a likelihood proxy aligned with the current Top Composite.")
     probability_top, sample_top, current_top_score = historical_event_probability(data, cycle_top_score, "top")
@@ -2361,7 +2530,7 @@ with tabs[5]:
         st.info("Insufficient completed historical analogues to produce a future top price range.")
     st.warning("The percentage follows the Top Composite (0–100); it is a cycle-condition indicator, not a calibrated statistical probability or confirmation of a top.")
 
-with tabs[6]:
+with tabs[7]:
     st.subheader("Support & Resistance Map")
     st.caption("Confluence of price structure, volume, moving averages and on-chain cost-basis levels. The liquidation layer is an additional reference when the source is available.")
     liq_above, liq_below, liq_source = [], [], "Unavailable"
@@ -2438,7 +2607,7 @@ with tabs[6]:
     st.warning("These are weekly/monthly liquidity zones for scenario planning, not guaranteed resting orders or a complete exchange liquidation map. The free liquidation feed is partial (tracked DEX positions); use position sizing and independent risk limits.")
 
 # CYCLE FORECAST — experimental supervised model
-with tabs[9]:
+with tabs[10]:
     st.subheader("Cycle Forecast · Experimental")
     st.caption(
         "A data-driven companion to the existing cycle scores. The model estimates forward outcome risk, "
