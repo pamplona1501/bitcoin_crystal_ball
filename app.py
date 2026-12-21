@@ -16,7 +16,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 import yfinance as yf
 
-# Bitcoin On-Chain Crystal Ball v1.2.0
+# Bitcoin On-Chain Crystal Ball v1.3.5
 # Free-first, local Streamlit app. Explore21 data is CC BY 4.0; attribute source.
 # Balanced Price uses the published BGeometrics metric or a documented derived fallback.
 
@@ -28,7 +28,7 @@ st.set_page_config(
 )
 
 API_BASE = "https://data.explore21.com/v1"
-ATTRIBUTION = "Data: Explore21 (CC BY 4.0) · Balanced Price: CoinSentry · Liquidation data: Blockmetric"
+ATTRIBUTION = "Data: Explore21 (CC BY 4.0) · 200W MA: Explore21 · Balanced Price: CoinSentry · Liquidation data: Blockmetric"
 
 METRICS = {
     "price": {
@@ -1012,6 +1012,73 @@ def fetch_btc_24h_change() -> tuple[float | None, float | None]:
         return None, None
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_yahoo_quote_24h(symbol: str, fallback_symbol: str | None = None) -> tuple[float | None, float | None]:
+    """Return latest available quote and change versus the closest observation ~24h earlier."""
+    for ticker_symbol in (symbol, fallback_symbol):
+        if not ticker_symbol:
+            continue
+        try:
+            hist = yf.Ticker(ticker_symbol).history(period="7d", interval="1h", auto_adjust=False)
+            if hist.empty or "Close" not in hist:
+                continue
+            close = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+            if len(close) < 2:
+                continue
+            idx = pd.to_datetime(close.index, utc=True)
+            close.index = idx
+            latest_time = close.index[-1]
+            target = latest_time - pd.Timedelta(hours=24)
+            # Exchange-traded assets may not have a candle at the exact 24h mark.
+            distances = np.abs((close.index - target).total_seconds())
+            nearest_pos = int(np.argmin(distances))
+            if distances[nearest_pos] > 6 * 3600:
+                # A daily close fallback is more useful across weekends/holidays.
+                daily = yf.Ticker(ticker_symbol).history(period="10d", interval="1d", auto_adjust=False)
+                daily_close = pd.to_numeric(daily.get("Close", pd.Series(dtype=float)), errors="coerce").dropna()
+                if len(daily_close) >= 2:
+                    old_value, latest_value = float(daily_close.iloc[-2]), float(daily_close.iloc[-1])
+                    return latest_value, (latest_value / old_value - 1) * 100 if old_value > 0 else None
+                continue
+            latest_value = float(close.iloc[-1])
+            prior_value = float(close.iloc[nearest_pos])
+            change = (latest_value / prior_value - 1) * 100 if prior_value > 0 else None
+            return latest_value, change
+        except Exception:
+            continue
+    return None, None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_bitcoin_ath() -> tuple[float | None, pd.Timestamp | None, str]:
+    """Fetch BTC all-time intraday high independently of the selected chart range."""
+    try:
+        response = requests.get(
+            "https://api.coingecko.com/api/v3/coins/bitcoin",
+            params={"localization":"false","tickers":"false","market_data":"true",
+                    "community_data":"false","developer_data":"false"},
+            headers={"User-Agent":"Bitcoin-On-Chain-Crystal-Ball/1.3.0"}, timeout=20
+        )
+        response.raise_for_status()
+        market = response.json().get("market_data", {})
+        value = float(market.get("ath", {}).get("usd"))
+        date_value = pd.to_datetime(market.get("ath_date", {}).get("usd"), utc=True, errors="coerce")
+        if np.isfinite(value) and value > 0 and pd.notna(date_value):
+            return value, pd.Timestamp(date_value).tz_localize(None), "CoinGecko · all-time intraday ATH"
+    except Exception:
+        pass
+    try:
+        hist = yf.Ticker("BTC-USD").history(period="max", interval="1d", auto_adjust=False)
+        if not hist.empty and "High" in hist:
+            highs = pd.to_numeric(hist["High"], errors="coerce").dropna()
+            if not highs.empty:
+                value = float(highs.max())
+                return value, pd.Timestamp(highs.idxmax()).tz_localize(None), "Yahoo Finance · maximum daily high"
+    except Exception:
+        pass
+    return None, None, "ATH provider unavailable"
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_yahoo_price(start_date: str) -> pd.Series:
     return fetch_yahoo_ohlcv(start_date)["price"].rename("price")
@@ -1878,6 +1945,9 @@ display_price = live_spot if live_spot is not None else data["price"].dropna().i
 spot_24h, change_24h = fetch_btc_24h_change()
 if spot_24h is not None and np.isfinite(spot_24h):
     display_price = float(spot_24h)
+mstr_price, mstr_change_24h = fetch_yahoo_quote_24h("MSTR")
+dxy_price, dxy_change_24h = fetch_yahoo_quote_24h("DX-Y.NYB", "^DXY")
+btc_ath_value, btc_ath_date, btc_ath_source = fetch_bitcoin_ath()
 # Refresh spot-sensitive ratios on every rerun without pretending daily on-chain
 # feeds or completed-candle RSI are intraday data.
 if live_spot is not None and pd.notna(live_spot):
@@ -1921,16 +1991,21 @@ tabs = st.tabs(["Overview", "Market Bottom", "Market Top", "Risk Metric", "Price
 # OVERVIEW
 with tabs[0]:
     st.subheader("Market Overview")
-    a, b, c, d = st.columns(4)
+    price_cols = st.columns(3)
     price_delta = f"{change_24h:+.2f}% · 24h" if change_24h is not None and np.isfinite(change_24h) else None
-    a.metric("BTC Price", fmt(display_price, "usd"), delta=price_delta,
-             delta_color="normal", help=f"Source: {live_source}. Change versus the price observed approximately 24 hours ago.")
+    mstr_delta = f"{mstr_change_24h:+.2f}% · 24h" if mstr_change_24h is not None and np.isfinite(mstr_change_24h) else None
+    dxy_delta = f"{dxy_change_24h:+.2f}% · 24h" if dxy_change_24h is not None and np.isfinite(dxy_change_24h) else None
+    price_cols[0].metric("BTC Price", fmt(display_price, "usd"), delta=price_delta,
+                         delta_color="normal", help=f"Source: {live_source}. Change versus the price observed approximately 24 hours ago.")
+    price_cols[1].metric("MSTR Price", f"${mstr_price:,.2f}" if mstr_price is not None else "—",
+                         delta=mstr_delta, delta_color="normal",
+                         help="Strategy (formerly MicroStrategy) common stock · Yahoo Finance. Change versus approximately 24 hours earlier; on non-trading days the latest two daily closes may be used.")
+    price_cols[2].metric("DXY", f"{dxy_price:,.2f}" if dxy_price is not None else "—",
+                         delta=dxy_delta, delta_color="normal",
+                         help="U.S. Dollar Index · Yahoo Finance (DX-Y.NYB, fallback ^DXY). Change versus approximately 24 hours earlier; on market holidays the latest two daily closes may be used.")
 
-    # Overview-only color rules: bottom >80 green; top >80 red;
-    # Risk Metric follows the five regimes (0–20, 20–40, ... 80–100).
+    # Overview keeps the single composite Risk Metric card; detailed Bottom/Top scores remain in their own tabs.
     risk_band_name, risk_band_color = regime(r_now)
-    bottom_card_color = "#36b37e" if pd.notna(b_now) and float(b_now) > 80 else "#f8fafc"
-    top_card_color = "#dc6666" if pd.notna(t_now) and float(t_now) > 80 else "#f8fafc"
 
     def overview_score_card(column, label, value, color, sublabel=None):
         value_text = f"{float(value):.3f}" if label == "Risk Metric" and pd.notna(value) else (f"{float(value):.1f}/100" if pd.notna(value) else "—")
@@ -1944,20 +2019,22 @@ with tabs[0]:
             unsafe_allow_html=True,
         )
 
-    overview_score_card(b, "Risk Metric", r_now, risk_band_color, risk_band_name)
-    overview_score_card(c, "Bottom Score", b_now, bottom_card_color)
-    overview_score_card(d, "Top Score", t_now, top_card_color)
-    st.markdown(
+    # Single compact card combines the numeric score and its dynamic regime.
+    risk_col = st.columns(1)[0]
+    risk_value_text = f"{float(r_now):.3f}" if pd.notna(r_now) else "—"
+    risk_col.markdown(
         f'<div style="background:#121e31;border:1px solid #26364d;border-left:5px solid {risk_color};'
-        f'padding:14px 18px;border-radius:12px;margin:10px 0 18px 0;">'
-        f'<span style="color:#9fb0c6;font-size:.82rem;">CURRENT RISK METRIC REGIME</span>'
-        f'<div style="font-size:1.5rem;font-weight:700;color:{risk_color};">{risk_name} · <span style="color:{action_color};">{risk_action}</span></div>'
+        f'padding:13px 18px;border-radius:12px;margin:0 0 18px 0;">'
+        f'<div style="color:#9fb0c6;font-size:.82rem;margin-bottom:7px;">CURRENT RISK METRIC REGIME</div>'
+        f'<div style="font-size:1.35rem;font-weight:700;color:{risk_color};line-height:1.15;">{risk_value_text}</div>'
+        f'<div style="font-size:1.35rem;font-weight:700;color:{risk_color};margin-top:5px;">'
+        f'{risk_name} · <span style="color:{action_color};">{risk_action}</span></div>'
         f'</div>',
         unsafe_allow_html=True,
     )
     st.plotly_chart(line_chart(data.assign(risk=risk, bottom_score=bottom, top_score=top),
                                "price", "Bitcoin Price (USD)", "USD",
-                               overlays=[("ma_200w", "200W MA", "#36b37e"), ("balanced_price", "Balanced Price", "#d7a64b")], log_y=True),
+                               overlays=[("ma_200w", "200W Moving Average", "#36b37e")], log_y=True),
                     use_container_width=True, key="btc_plotly_01")
     st.subheader("Cycle scores over time")
     score_frame = pd.DataFrame({"Bottom": bottom, "Top": top, "Risk Metric": risk}).dropna(how="all")
@@ -1978,7 +2055,7 @@ with tabs[0]:
     st.subheader("Key on-chain readings")
     cols = st.columns(5)
     quick = [("mvrv", "MVRV", "multiple"), ("mvrv_z", "MVRV Z-Score", "number"),
-             ("realized_price", "Realized Price", "usd"), ("balanced_price", "Balanced Price", "usd"),
+             ("realized_price", "Realized Price", "usd"), ("ma_200w", "200W Moving Average", "usd"),
              ("supply_profit", "Supply in Profit", "percent")]
     for col, (key, label, unit) in zip(cols, quick):
         value = latest.get(key, np.nan)
@@ -2004,13 +2081,15 @@ with tabs[1]:
         ("realized_price", "Network Realized Price", "usd", "Aggregate cost-basis reference, not a hard floor."),
         ("balanced_price", "Balanced Price", "usd", "Realized Price minus Transferred Price; external BGeometrics series, updated by provider."),
         ("sth_realized_price", "STH Realized Price", "usd", "Short-term holder cost basis; not the LTH cost basis."),
+        ("ma_200w", "200-Week Moving Average", "usd", "Long-term trend reference; compare BTC spot with the 200-week average."),
         ("price_vs_200w", "Price / 200W MA", "multiple", "Below 1 means price is under its 200-week average."),
         ("rsi_weekly", "Weekly RSI (14)", "number", "Low weekly RSI can indicate deeply oversold momentum."),
     ]
     grid = st.columns(3)
     for i, (key, label, unit, help_text) in enumerate(bottom_items):
         val = latest.get(key, np.nan)
-        state, state_label, state_color = indicator_signal(key, latest, components)
+        signal_key = "price_vs_200w" if key == "ma_200w" else key
+        state, state_label, state_color = indicator_signal(signal_key, latest, components)
         value_text = fmt(val, unit)
         grid[i % 3].markdown(
             f'<div style="background:#121e31;border:1px solid {state_color};border-left:5px solid {state_color};'
@@ -2037,15 +2116,12 @@ with tabs[2]:
     top_history_col.metric(f"Highest Top Score · {datetime.now().year}",
                            f"{top_high_value:.1f}/100" if top_high_value is not None else "Collecting…",
                            top_high_date)
-    valid_ath = data["price"].dropna() if "price" in data else pd.Series(dtype=float)
-    if not valid_ath.empty:
-        ath_value = float(valid_ath.max())
-        ath_date = valid_ath[valid_ath.eq(ath_value)].index[-1]
-        ath_col.metric("Bitcoin All-Time High", fmt(ath_value, "usd"),
-                       pd.Timestamp(ath_date).strftime("%d %b %Y"),
-                       help="Highest daily closing price in the available BTC price history.")
+    if btc_ath_value is not None and btc_ath_date is not None:
+        ath_col.metric("Bitcoin All-Time High", fmt(btc_ath_value, "usd"),
+                       pd.Timestamp(btc_ath_date).strftime("%d %b %Y"),
+                       help=f"All-time intraday high, independent of the selected historical range. Source: {btc_ath_source}.")
     else:
-        ath_col.metric("Bitcoin All-Time High", "N/A", "Price history unavailable")
+        ath_col.metric("Bitcoin All-Time High", "N/A", "ATH provider unavailable")
     top_items = [
         ("mvrv", "MVRV Ratio", "multiple"),
         ("mvrv_z", "MVRV Z-Score", "number"),
@@ -2432,11 +2508,36 @@ with tabs[9]:
         )
     else:
         st.warning(f"Next halving estimate unavailable: {halving_info.get('error', 'block-height provider unavailable')}")
-    bp_col, rp_col, sth_col, lth_col = st.columns(4)
-    bp_col.metric("Balanced Price", fmt(latest.get("balanced_price"), "usd"))
-    rp_col.metric("Network Realized Price", fmt(latest.get("realized_price"), "usd"))
-    sth_col.metric("STH Realized Price", fmt(latest.get("sth_realized_price"), "usd"))
-    lth_col.metric("LTH Realized Price", fmt(latest.get("lth_realized_price"), "usd"))
+    st.markdown("#### Long-term price references vs BTC spot")
+    reference_cols = st.columns(4)
+    reference_prices = [
+        ("ma_200w", "200-Week Moving Average"),
+        ("balanced_price", "Balanced Price"),
+        ("sth_realized_price", "STH Realized Price"),
+        ("lth_realized_price", "LTH Realized Price"),
+    ]
+    spot_reference = float(display_price) if display_price is not None and np.isfinite(float(display_price)) else np.nan
+    for col, (key, label) in zip(reference_cols, reference_prices):
+        ref_value = latest.get(key, np.nan)
+        if pd.notna(ref_value) and float(ref_value) > 0 and pd.notna(spot_reference):
+            # Requested display convention: reference below BTC spot = red;
+            # reference above BTC spot = green.
+            reference_premium = (float(ref_value) / spot_reference - 1.0) * 100.0
+            delta_text = f"{reference_premium:+.1f}% vs BTC spot"
+            badge_bg = "rgba(54,179,126,.16)" if reference_premium > 0 else "rgba(220,102,102,.16)"
+            badge_fg = "#63d6a1" if reference_premium > 0 else "#ef8585"
+        else:
+            delta_text, badge_bg, badge_fg = "—", "rgba(148,163,184,.14)", "#9fb0c6"
+        col.markdown(
+            f'<div style="background:#121e31;border:1px solid #26364d;border-radius:11px;'
+            f'padding:12px 14px;min-height:112px;">'
+            f'<div style="font-size:.76rem;color:#9fb0c6;margin-bottom:5px;">{label}</div>'
+            f'<div style="font-family:Manrope,sans-serif;font-size:1.55rem;font-weight:600;color:#f8fafc;line-height:1.2;">{fmt(ref_value, "usd")}</div>'
+            f'<div style="display:inline-block;margin-top:7px;padding:3px 8px;border-radius:6px;'
+            f'background:{badge_bg};color:{badge_fg};font-size:.78rem;font-weight:600;">{delta_text}</div></div>',
+            unsafe_allow_html=True,
+        )
+        col.caption("Below BTC spot: red. Above BTC spot: green. Relative-price context, not a standalone buy signal.")
     st.caption("Balanced Price: CoinSentry. LTH: source shown below; NodeWitness fallback is a dated weekly UTXO snapshot, not a reconstructed daily history.")
     st.markdown("[Balanced Price source](https://coinsentry.app/indicators/bitcoin-balanced-price) · [LTH methodology](https://nodewitness.com/en/charts/bitcoin-sth-lth-realized-price-chart/)")
     st.plotly_chart(line_chart(data, "realized_price", "Realized Price & STH Realized Price", "USD",
@@ -2456,14 +2557,11 @@ with tabs[5]:
     st.subheader("Cycle Comparison Bottom")
     st.caption("Historical cycle overlays and a bottom likelihood proxy aligned to the current composite score.")
     probability, sample_n, current_score = historical_bottom_probability(data, bottom)
-    left, right = st.columns(2)
     if probability is None:
-        left.metric("Bottom Likelihood (score-aligned)", "N/D")
-        right.metric("Risk Metric", f"{r_now:.3f}" if pd.notna(r_now) else "N/D")
+        st.metric("Bottom Likelihood (score-aligned)", "N/D")
         st.info("There are not enough completed historical samples to estimate the frequency of comparable events.")
     else:
-        left.metric("Bottom Likelihood (score-aligned)", f"{probability:.1f}%", help="Likelihood proxy aligned with the current Bottom Composite (0–100). This is not a calibrated statistical probability; historical samples provide context.")
-        right.metric("Risk Metric", f"{r_now:.3f}" if pd.notna(r_now) else "N/D", risk_name)
+        st.metric("Bottom Likelihood (score-aligned)", f"{probability:.1f}%", help="Likelihood proxy aligned with the current Bottom Composite (0–100). This is not a calibrated statistical probability; historical samples provide context.")
         st.caption(f"Current Bottom Score: {current_score:.1f}/100 · historical observations near this score: {sample_n}.")
     st.plotly_chart(cycle_comparison_figure(data), use_container_width=True, key="btc_plotly_16")
     st.caption("Cycles are aligned to their respective reference lows and price is normalized to 100 on that date. 2020 is an intermediate shock low, not necessarily a macro cycle bottom.")
@@ -2507,15 +2605,12 @@ with tabs[6]:
     st.subheader("Cycle Comparison Top")
     st.caption("Compares cycle tops and presents a likelihood proxy aligned with the current Top Composite.")
     probability_top, sample_top, current_top_score = historical_event_probability(data, cycle_top_score, "top")
-    left, right = st.columns(2)
     if probability_top is None:
-        left.metric("Top Likelihood (score-aligned)", "N/D")
-        right.metric("Risk Metric", f"{r_now:.3f}" if pd.notna(r_now) else "N/D", risk_name)
+        st.metric("Top Likelihood (score-aligned)", "N/D")
         st.info("Insufficient completed history to calculate a comparable frequency.")
     else:
-        left.metric("Top Likelihood (score-aligned)", f"{probability_top:.1f}%",
-                    help="Likelihood proxy aligned with the current Top Composite (0–100). This is not a calibrated statistical probability; historical samples provide context.")
-        right.metric("Risk Metric", f"{r_now:.3f}" if pd.notna(r_now) else "N/D", risk_name)
+        st.metric("Top Likelihood (score-aligned)", f"{probability_top:.1f}%",
+                  help="Likelihood proxy aligned with the current Top Composite (0–100). This is not a calibrated statistical probability; historical samples provide context.")
         st.caption(f"Current Top Composite: {current_top_score:.1f}/100 · historical observations near this score: {sample_top}.")
     st.plotly_chart(cycle_top_comparison_figure(data), use_container_width=True, key="btc_plotly_17")
     st.markdown("#### Forward cycle-top price range")
@@ -2540,11 +2635,45 @@ with tabs[7]:
     except Exception as exc:
         liq_error = str(exc)
     supports, resistances = support_resistance_levels(data, liq_above, liq_below)
-    current_price = float(data["price"].dropna().iloc[-1])
+    current_price = float(display_price) if display_price is not None and np.isfinite(float(display_price)) else float(data["price"].dropna().iloc[-1])
     c1,c2,c3 = st.columns(3)
-    c1.metric("BTC Price",fmt(current_price,"usd"))
-    c2.metric("Nearest Support",fmt(supports.iloc[0]["Price"],"usd") if not supports.empty else "N/D")
-    c3.metric("Nearest Resistance",fmt(resistances.iloc[0]["Price"],"usd") if not resistances.empty else "N/D")
+    sr_btc_delta = f"{change_24h:+.2f}% · 24h" if change_24h is not None and np.isfinite(change_24h) else "—"
+    nearest_support = float(supports.iloc[0]["Price"]) if not supports.empty else np.nan
+    nearest_resistance = float(resistances.iloc[0]["Price"]) if not resistances.empty else np.nan
+    support_delta = (nearest_support / current_price - 1.0) * 100.0 if pd.notna(nearest_support) else None
+    resistance_delta = (nearest_resistance / current_price - 1.0) * 100.0 if pd.notna(nearest_resistance) else None
+
+    def sr_metric_card(column, label, value, delta, color, background, note=None):
+        column.markdown(
+            f'<div style="background:#121e31;border:1px solid #26364d;border-radius:11px;'
+            f'padding:14px 16px;min-height:112px;">'
+            f'<div style="font-size:.78rem;color:#9fb0c6;margin-bottom:5px;">{label}</div>'
+            f'<div style="font-family:Manrope,sans-serif;font-size:1.75rem;font-weight:600;color:#f8fafc;line-height:1.2;">{value}</div>'
+            f'<div style="display:inline-block;margin-top:7px;padding:3px 8px;border-radius:6px;'
+            f'background:{background};color:{color};font-size:.78rem;font-weight:600;">{delta}</div>'
+            f'</div>', unsafe_allow_html=True)
+        if note:
+            column.caption(note)
+
+    btc_delta_color = "#ef8585" if change_24h is not None and change_24h < 0 else "#63d6a1"
+    btc_delta_bg = "rgba(220,102,102,.16)" if change_24h is not None and change_24h < 0 else "rgba(54,179,126,.16)"
+    sr_metric_card(c1, "BTC Price", fmt(current_price, "usd"), sr_btc_delta,
+                   btc_delta_color, btc_delta_bg)
+    support_is_below = support_delta is not None and support_delta < 0
+    support_color = "#ef8585" if support_is_below else "#63d6a1"
+    support_bg = "rgba(220,102,102,.16)" if support_is_below else "rgba(54,179,126,.16)"
+    sr_metric_card(c2, "Nearest Support", fmt(nearest_support, "usd") if pd.notna(nearest_support) else "N/D",
+                   f"{support_delta:+.2f}% vs BTC" if support_delta is not None else "—",
+                   support_color, support_bg,
+                   "Support below BTC spot is red; a level above spot is green.")
+    resistance_is_above = resistance_delta is not None and resistance_delta > 0
+    resistance_color = "#63d6a1" if resistance_is_above else "#ef8585"
+    resistance_bg = "rgba(54,179,126,.16)" if resistance_is_above else "rgba(220,102,102,.16)"
+    sr_metric_card(c3, "Nearest Resistance",
+                   fmt(nearest_resistance, "usd") if pd.notna(nearest_resistance) else "N/D",
+                   f"{resistance_delta:+.2f}% vs BTC" if resistance_delta is not None else "—",
+                   resistance_color, resistance_bg,
+                   "Resistance above BTC spot is green; a level below spot is red.")
     srfig=go.Figure()
     weekly_chart=data.resample("W-SUN").agg({
         "price":"last",
@@ -2580,14 +2709,20 @@ with tabs[7]:
         st.markdown("#### Support levels")
         if supports.empty: st.info("No valid support levels below the current price.")
         else:
-            show=supports.copy(); show["Price"]=show["Price"].map(lambda x:f"${x:,.0f}")
-            st.dataframe(show,use_container_width=True,hide_index=True)
+            show=supports.copy()
+            show["Distance vs BTC"] = ((pd.to_numeric(show["Price"], errors="coerce") / current_price) - 1.0) * 100.0
+            show["Price"]=show["Price"].map(lambda x:f"${x:,.0f}")
+            show["Distance vs BTC"] = show["Distance vs BTC"].map(lambda x:f"{x:+.2f}%" if pd.notna(x) else "N/D")
+            st.dataframe(show.style.map(lambda _: "color: #dc6666; font-weight: 600;", subset=["Distance vs BTC"]),use_container_width=True,hide_index=True)
     with right:
         st.markdown("#### Resistance levels")
         if resistances.empty: st.info("No valid resistance levels above the current price.")
         else:
-            show=resistances.copy(); show["Price"]=show["Price"].map(lambda x:f"${x:,.0f}")
-            st.dataframe(show,use_container_width=True,hide_index=True)
+            show=resistances.copy()
+            show["Distance vs BTC"] = ((pd.to_numeric(show["Price"], errors="coerce") / current_price) - 1.0) * 100.0
+            show["Price"]=show["Price"].map(lambda x:f"${x:,.0f}")
+            show["Distance vs BTC"] = show["Distance vs BTC"].map(lambda x:f"{x:+.2f}%" if pd.notna(x) else "N/D")
+            st.dataframe(show.style.map(lambda _: "color: #36b37e; font-weight: 600;", subset=["Distance vs BTC"]),use_container_width=True,hide_index=True)
     st.markdown("#### Suggested liquidity pools · forward horizons")
     liquidity_ranges=forward_liquidity_ranges(data,current_price)
     if not liquidity_ranges.empty and liquidity_ranges["Lower pool"].notna().any():
@@ -2600,7 +2735,7 @@ with tabs[7]:
     else:
         st.info("There is not enough weekly history to calculate forward ranges yet.")
     st.markdown("#### Method & source coverage")
-    st.caption("Weekly structure: 5-week confirmed swing pivots and 2-year weekly volume profile. Macro anchors: 200W SMA, 20W SMA, 21W EMA and on-chain cost-basis levels (Realized Price, STH Realized Price and Balanced Price). Nearby levels are merged into broader zones and ranked by confluence.")
+    st.caption("Weekly structure: 5-week confirmed swing pivots and 2-year weekly volume profile. Macro anchors: 200W SMA, 20W SMA, 21W EMA and on-chain cost-basis levels (Realized Price, STH Realized Price and Balanced Price). Distance is measured from current BTC spot: supports below spot are shown in green (relatively attractive levels), while resistances above spot are shown in red. Nearby levels are merged into broader zones and ranked by confluence.")
     st.caption(f"Liquidation source: {liq_source}.")
     if liq_error:
         st.warning(f"Liquidation map indisponível: {liq_error}")
