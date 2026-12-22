@@ -13,10 +13,11 @@ from plotly.subplots import make_subplots
 import requests
 import re
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_autorefresh import st_autorefresh
 import yfinance as yf
 
-# Bitcoin On-Chain Crystal Ball v1.3.5
+# Bitcoin On-Chain Crystal Ball v1.4.0
 # Free-first, local Streamlit app. Explore21 data is CC BY 4.0; attribute source.
 # Balanced Price uses the published BGeometrics metric or a documented derived fallback.
 
@@ -1049,7 +1050,91 @@ def fetch_yahoo_quote_24h(symbol: str, fallback_symbol: str | None = None) -> tu
     return None, None
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_strategy_mnav() -> tuple[float | None, str]:
+    """Read Strategy's published mNAV; never approximate it from stale fields.
+
+    Current definition: MSTR Class A share price divided by Net BTC Per Share ($),
+    after specified senior claims and USD Assets. Accept only an explicitly
+    published mNAV value from Strategy, not a market-cap/reserve proxy.
+    """
+    from html import unescape
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json,text/html,application/xhtml+xml,text/plain,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    def _valid(raw):
+        try:
+            value = float(str(raw).replace(",", "").replace("$", "").replace("x", "").strip())
+            return value if np.isfinite(value) and 0.05 <= value <= 20 else None
+        except Exception:
+            return None
+
+    def _find_published_mnav(obj):
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if str(key).lower() in {"mnav", "mnavvalue", "publishedmnav", "marketnetassetvalue"}:
+                    if isinstance(value, dict):
+                        for subkey in ("value", "multiple", "current", "latest"):
+                            if subkey in value:
+                                found = _valid(value[subkey])
+                                if found is not None:
+                                    return found
+                    else:
+                        found = _valid(value)
+                        if found is not None:
+                            return found
+            for value in obj.values():
+                found = _find_published_mnav(value)
+                if found is not None:
+                    return found
+        elif isinstance(obj, list):
+            for value in obj:
+                found = _find_published_mnav(value)
+                if found is not None:
+                    return found
+        return None
+
+    for url in (
+        "https://api.strategy.com/btc/mstrKpiData",
+        "https://api.strategy.com/btc/bitcoinKpis",
+    ):
+        try:
+            response = requests.get(url, headers=headers, timeout=15)
+            response.raise_for_status()
+            found = _find_published_mnav(response.json())
+            if found is not None:
+                return found, "Strategy official API · published mNAV"
+        except Exception:
+            pass
+
+    for url in ("https://www.strategy.com/btc", "https://www.strategy.com/"):
+        try:
+            response = requests.get(url, headers=headers, timeout=20)
+            response.raise_for_status()
+            body = unescape(response.text)
+            patterns = (
+                r"""(?i)["'](?:mNAV|mnavValue|publishedMnav|marketNetAssetValue)["']\s*:\s*["']?([0-9]+(?:\.[0-9]+)?)\s*x?""",
+                r"""(?i)\bmNAV\b\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*x\b""",
+                r"""(?i)\bmNAV\b.{0,400}?([0-9]+(?:\.[0-9]+)?)\s*x\b""",
+                r"""(?i)([0-9]+(?:\.[0-9]+)?)\s*x\b.{0,120}?\bmNAV\b""",
+            )
+            for pattern in patterns:
+                match = re.search(pattern, body, flags=re.DOTALL)
+                if match:
+                    found = _valid(match.group(1))
+                    if found is not None:
+                        return found, "Strategy official BTC dashboard · published mNAV"
+        except Exception:
+            continue
+
+    return None, "Strategy official published mNAV unavailable"
+
+
 def fetch_bitcoin_ath() -> tuple[float | None, pd.Timestamp | None, str]:
     """Fetch BTC all-time intraday high independently of the selected chart range."""
     try:
@@ -1699,7 +1784,83 @@ def record_and_read_score_history(bottom_score: Any, top_score: Any, risk_score:
     return result
 
 
-def risk_price_sensitivity(data: pd.DataFrame, current_price: float, current_risk: float) -> pd.DataFrame:
+def historical_risk_price_reference(
+    price_data: pd.DataFrame,
+    risk_history: pd.Series,
+    target_levels: list[float],
+    lookback_days: int = 365,
+    min_episodes: int = 2,
+) -> pd.DataFrame:
+    """Estimate trigger prices from historical cycle-relative price multiples.
+
+    For each upward crossing of a Risk Metric threshold, measure BTC price
+    relative to the trailing 365-day low at that date. The current-cycle
+    reference is the current trailing 365-day low multiplied by the historical
+    median ratio. No extrapolation beyond observed historical episodes is used.
+    """
+    if "price" not in price_data.columns or risk_history is None:
+        return pd.DataFrame(columns=["Risk Metric trigger", "Estimated BTC price", "Historical range", "Episodes"])
+    frame = pd.concat(
+        [
+            pd.to_numeric(price_data["price"], errors="coerce").rename("price"),
+            pd.to_numeric(risk_history, errors="coerce").rename("risk"),
+        ],
+        axis=1,
+    ).dropna().sort_index()
+    frame = frame[(frame["price"] > 0) & (frame["risk"] >= 0) & (frame["risk"] <= 1)]
+    if len(frame) < 180:
+        return pd.DataFrame(columns=["Risk Metric trigger", "Estimated BTC price", "Historical range", "Episodes"])
+
+    current_date = frame.index.max()
+    current_window = frame.loc[frame.index >= current_date - pd.Timedelta(days=lookback_days)]
+    if current_window.empty:
+        return pd.DataFrame(columns=["Risk Metric trigger", "Estimated BTC price", "Historical range", "Episodes"])
+    current_cycle_low = float(current_window["price"].min())
+    if not np.isfinite(current_cycle_low) or current_cycle_low <= 0:
+        return pd.DataFrame(columns=["Risk Metric trigger", "Estimated BTC price", "Historical range", "Episodes"])
+
+    rows = []
+    for level in sorted(set(float(x) for x in target_levels if 0 < float(x) < 1)):
+        prior = frame["risk"].shift(1)
+        crossing_dates = frame.index[(prior < level) & (frame["risk"] >= level)]
+        ratios = []
+        last_event = None
+        for date in crossing_dates:
+            # Avoid counting noisy recrossings as independent cycle episodes.
+            if last_event is not None and (date - last_event).days < 180:
+                continue
+            hist_window = frame.loc[
+                (frame.index <= date) &
+                (frame.index >= date - pd.Timedelta(days=lookback_days)),
+                "price",
+            ]
+            if len(hist_window) < 90:
+                continue
+            cycle_low = float(hist_window.min())
+            event_price = float(frame.loc[date, "price"])
+            if cycle_low > 0 and event_price > 0:
+                ratios.append(event_price / cycle_low)
+                last_event = date
+
+        if len(ratios) >= min_episodes:
+            q25, median, q75 = np.quantile(ratios, [0.25, 0.50, 0.75])
+            estimate = current_cycle_low * float(median)
+            low = current_cycle_low * float(q25)
+            high = current_cycle_low * float(q75)
+            price_range = f"${low:,.0f}–${high:,.0f}"
+        else:
+            estimate = np.nan
+            price_range = "N/E · insufficient historical episodes"
+        rows.append({
+            "Risk Metric trigger": level,
+            "Estimated BTC price": estimate,
+            "Historical range": price_range,
+            "Episodes": len(ratios),
+        })
+    return pd.DataFrame(rows)
+
+
+def risk_price_sensitivity(data: pd.DataFrame, current_price: float, current_risk: float, target_levels: list[float] | None = None, return_crossings: bool = False) -> pd.DataFrame:
     """Estimate price sensitivity using the same weighted percentile model.
 
     Price-linked inputs are repriced while non-recomputable on-chain observations
@@ -1771,7 +1932,9 @@ def risk_price_sensitivity(data: pd.DataFrame, current_price: float, current_ris
     scores=np.array([projected_score(x) for x in grid])
     if not np.isfinite(scores).any():
         return pd.DataFrame()
-    levels=[.2,.4,.6,.8]
+    levels=sorted(set(float(x) for x in (target_levels if target_levels is not None else [.2,.4,.6,.8]) if 0 < float(x) < 1))
+    if not levels:
+        return pd.DataFrame()
     def crossing(level):
         d=scores-level
         ix=np.where(np.isfinite(d[:-1]) & np.isfinite(d[1:]) & (d[:-1]*d[1:]<=0))[0]
@@ -1783,6 +1946,11 @@ def risk_price_sensitivity(data: pd.DataFrame, current_price: float, current_ris
         return float(x1+(level-y1)*(x2-x1)/(y2-y1)) if y2!=y1 else float((x1+x2)/2)
 
     crossings={level:crossing(level) for level in levels}
+    if return_crossings:
+        return pd.DataFrame([
+            {"Risk Metric trigger": level, "Estimated BTC price": crossings[level]}
+            for level in levels
+        ])
     rows=[]
     for i,name in enumerate(["Very Low","Low","Moderate","High","Extreme"]):
         lower_level = levels[i-1] if i>0 else None
@@ -1991,18 +2159,78 @@ tabs = st.tabs(["Overview", "Market Bottom", "Market Top", "Risk Metric", "Price
 # OVERVIEW
 with tabs[0]:
     st.subheader("Market Overview")
-    price_cols = st.columns(3)
-    price_delta = f"{change_24h:+.2f}% · 24h" if change_24h is not None and np.isfinite(change_24h) else None
-    mstr_delta = f"{mstr_change_24h:+.2f}% · 24h" if mstr_change_24h is not None and np.isfinite(mstr_change_24h) else None
-    dxy_delta = f"{dxy_change_24h:+.2f}% · 24h" if dxy_change_24h is not None and np.isfinite(dxy_change_24h) else None
-    price_cols[0].metric("BTC Price", fmt(display_price, "usd"), delta=price_delta,
-                         delta_color="normal", help=f"Source: {live_source}. Change versus the price observed approximately 24 hours ago.")
-    price_cols[1].metric("MSTR Price", f"${mstr_price:,.2f}" if mstr_price is not None else "—",
-                         delta=mstr_delta, delta_color="normal",
-                         help="Strategy (formerly MicroStrategy) common stock · Yahoo Finance. Change versus approximately 24 hours earlier; on non-trading days the latest two daily closes may be used.")
-    price_cols[2].metric("DXY", f"{dxy_price:,.2f}" if dxy_price is not None else "—",
-                         delta=dxy_delta, delta_color="normal",
-                         help="U.S. Dollar Index · Yahoo Finance (DX-Y.NYB, fallback ^DXY). Change versus approximately 24 hours earlier; on market holidays the latest two daily closes may be used.")
+    price_delta = f"{change_24h:+.2f}% · 24h" if change_24h is not None and np.isfinite(change_24h) else "—"
+    mstr_delta = f"{mstr_change_24h:+.2f}% · 24h" if mstr_change_24h is not None and np.isfinite(mstr_change_24h) else "—"
+    dxy_delta = f"{dxy_change_24h:+.2f}% · 24h" if dxy_change_24h is not None and np.isfinite(dxy_change_24h) else "—"
+    mnav_value, mnav_source = fetch_strategy_mnav()
+    # Estimated relative 24h mNAV move: MSTR return divided by BTC return,
+    # assuming Net BTC Per Share did not change during the comparison window.
+    mnav_change_24h = None
+    if (mnav_value is not None and mstr_change_24h is not None and
+            change_24h is not None and np.isfinite(mstr_change_24h) and
+            np.isfinite(change_24h) and (1 + change_24h / 100) > 0):
+        mnav_change_24h = ((1 + mstr_change_24h / 100) / (1 + change_24h / 100) - 1) * 100
+    mnav_delta = f"{mnav_change_24h:+.2f}% · est. 24h" if mnav_change_24h is not None else "24h change N/D"
+    mnav_text = f"{mnav_value:.2f}x" if mnav_value is not None else "N/D"
+
+    # One unified row of native-looking metric cards. BTC, MSTR and DXY
+    # preserve the original Overview appearance and open TradingView on click.
+    # mNAV links to Strategy's official website.
+    def _overview_card(label, value, delta, url=None, help_text="", delta_color="normal"):
+        from html import escape as _escape
+        label_html = _escape(str(label))
+        value_html = _escape(str(value))
+        delta_html = _escape(str(delta))
+        positive = str(delta).startswith("+")
+        negative = str(delta).startswith("-")
+        is_green = (positive and delta_color == "normal") or (negative and delta_color == "inverse")
+        delta_fg = "#63d6a1" if is_green else "#ef8585"
+        delta_bg = "rgba(54,179,126,.13)" if is_green else "rgba(220,102,102,.14)"
+        inner = (
+            f'<div class="overview-metric-label">{label_html}</div>'
+            f'<div class="overview-metric-value">{value_html}</div>'
+            f'<div class="overview-metric-delta" style="color:{delta_fg};background:{delta_bg};">{delta_html}</div>'
+        )
+        if url:
+            return f'<a class="overview-metric-card overview-metric-link" href="{_escape(url, quote=True)}" target="_blank" rel="noopener noreferrer" title="{_escape(help_text, quote=True)}">{inner}</a>'
+        return f'<div class="overview-metric-card" title="{_escape(help_text, quote=True)}">{inner}</div>'
+
+    cards_html = "".join([
+        _overview_card("BTC Price ↗", fmt(display_price, "usd"), price_delta,
+                       "https://www.tradingview.com/chart/?symbol=COINBASE%3ABTCUSD",
+                       f"Source: {live_source}. Change versus approximately 24 hours earlier."),
+        _overview_card("MSTR Price ↗", f"${mstr_price:,.2f}" if mstr_price is not None else "—", mstr_delta,
+                       "https://www.tradingview.com/chart/?symbol=NASDAQ%3AMSTR",
+                       "Strategy common stock · Yahoo Finance. Change versus approximately 24 hours earlier."),
+        _overview_card("DXY ↗", f"{dxy_price:,.2f}" if dxy_price is not None else "—", dxy_delta,
+                       "https://www.tradingview.com/chart/?symbol=TVC%3ADXY",
+                       "U.S. Dollar Index · Yahoo Finance. Change versus approximately 24 hours earlier."),
+        _overview_card("MSTR mNAV ↗", mnav_text, mnav_delta, "https://www.strategy.com/",
+                       f"{mnav_source}. Official Strategy mNAV; 24h change is estimated from MSTR return relative to BTC return."),
+    ])
+    # Render trusted, escaped card HTML directly in Streamlit's page DOM.
+    # This avoids components.html (deprecated) and, importantly, avoids the
+    # `components` name collision with the score-model DataFrame above.
+    # The entire BTC/MSTR/DXY card is one real anchor; mNAV opens Strategy's official website.
+    overview_html = f'''<style>
+      @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap');
+      .overview-metric-grid {{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:16px; width:100%; }}
+      .overview-metric-card {{ display:block; box-sizing:border-box; min-width:0; min-height:91px; padding:13px 15px; border-radius:13px;
+        border:1px solid #2a3b54; background:linear-gradient(145deg,#142238,#101b2c); color:#f8fafc;
+        text-decoration:none !important; overflow:hidden; }}
+      .overview-metric-link {{ cursor:pointer; transition:border-color .15s ease, transform .15s ease; }}
+      .overview-metric-link:hover {{ border-color:#6b8db8; transform:translateY(-1px); text-decoration:none !important; }}
+      .overview-metric-link:focus-visible {{ outline:2px solid #8ab4e8; outline-offset:2px; }}
+      .overview-metric-label {{ color:#aabbd0; font-family:'DM Sans',Arial,sans-serif; font-size:.82rem; line-height:1.25; margin-bottom:3px; }}
+      .overview-metric-value {{ color:#f8fafc; font-family:'Manrope',Arial,sans-serif; font-size:clamp(1.15rem,1.8vw,1.75rem);
+        font-weight:500; line-height:1.15; white-space:nowrap; }}
+      .overview-metric-delta {{ display:inline-block; margin-top:5px; padding:2px 6px; border-radius:5px;
+        font-family:'DM Sans',Arial,sans-serif; font-size:.76rem; line-height:1.25; }}
+      @media(max-width:850px) {{ .overview-metric-grid {{ grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }} }}
+      @media(max-width:480px) {{ .overview-metric-grid {{ grid-template-columns:1fr; }} }}
+    </style><div class="overview-metric-grid">{cards_html}</div>'''
+    st.markdown(overview_html, unsafe_allow_html=True)
+    st.caption("mNAV: Strategy's published market-derived ratio. A value below 1.0x indicates a discount to Net BTC Per Share, not an automatic buy signal. Estimated 24h change assumes Net BTC Per Share did not change during the period.")
 
     # Overview keeps the single composite Risk Metric card; detailed Bottom/Top scores remain in their own tabs.
     risk_band_name, risk_band_color = regime(r_now)
@@ -2172,14 +2400,73 @@ with tabs[3]:
     st.subheader("BTC Risk Metric")
     st.caption(f"Transparent heuristic model using the same indicators and weights. Current regime: {risk_name} · {risk_action}. This is not the proprietary Into The Cryptoverse indicator.")
     st.metric("Current Risk Metric", f"{r_now:.3f}" if pd.notna(r_now) else "—", f"{risk_name} · {risk_action}")
-    st.markdown("#### Estimated BTC price ranges by region")
-    price_bands = risk_price_sensitivity(data, float(display_price), float(r_now) if pd.notna(r_now) else np.nan)
-    if not price_bands.empty:
-        st.dataframe(price_bands, use_container_width=True, hide_index=True)
-        st.caption("Sensitivity analysis: price-linked indicators are repriced while on-chain inputs that cannot be recalculated directly are held constant. MVRV/Puell scale with price; MVRV Z uses a conservative response calibrated to historical dispersion; Supply in Profit uses its historical relationship with log(price); price ratios are recalculated directly. This is not a forecast or a full UTXO-level recalculation.")
-        st.caption("Open-ended regions are shown as below or above the nearest supported threshold. No artificial price is assigned when the model does not cross a boundary.")
+    st.markdown("#### Estimated BTC price ranges by Risk Metric region")
+    # Keep the full regional range view, but derive every boundary from the
+    # same historical-cycle engine used by the Take Profit planner.
+    # Include the 0.50–0.95 sell triggers so the detailed table aligns exactly.
+    shared_trigger_levels = [0.20, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 0.95]
+    shared_trigger_prices = historical_risk_price_reference(
+        data, risk, shared_trigger_levels,
+        lookback_days=365,
+        min_episodes=2,
+    )
+    if not shared_trigger_prices.empty:
+        trigger_map = {
+            round(float(row["Risk Metric trigger"]), 4): row
+            for _, row in shared_trigger_prices.iterrows()
+        }
+
+        def _risk_price_text(level):
+            row = trigger_map.get(round(float(level), 4))
+            if row is None or pd.isna(row["Estimated BTC price"]) or not np.isfinite(row["Estimated BTC price"]):
+                return None
+            return float(row["Estimated BTC price"])
+
+        region_specs = [
+            ("Very Low", 0.00, 0.20),
+            ("Low", 0.20, 0.40),
+            ("Moderate", 0.40, 0.60),
+            ("High", 0.60, 0.80),
+            ("Extreme", 0.80, 1.00),
+        ]
+        region_rows = []
+        for region_name, lower, upper in region_specs:
+            lower_price = _risk_price_text(lower) if lower > 0 else None
+            upper_price = _risk_price_text(upper) if upper < 1 else None
+            if lower_price is not None and upper_price is not None:
+                range_text = f"${min(lower_price, upper_price):,.0f} – ${max(lower_price, upper_price):,.0f}"
+            elif lower_price is None and upper_price is not None:
+                range_text = f"Below ${upper_price:,.0f}"
+            elif lower_price is not None and upper_price is None:
+                range_text = f"Above ${lower_price:,.0f}"
+            else:
+                range_text = "N/E · insufficient historical episodes"
+            region_rows.append({
+                "Risk region": region_name,
+                "Risk Metric band": f"{lower:.2f}–{upper:.2f}",
+                "Estimated BTC price range": range_text,
+            })
+        st.dataframe(pd.DataFrame(region_rows), use_container_width=True, hide_index=True)
+
+        st.markdown("#### Estimated BTC prices at take-profit triggers")
+        risk_price_table = shared_trigger_prices[
+            shared_trigger_prices["Risk Metric trigger"].isin([0.50, 0.60, 0.70, 0.80, 0.90, 0.95])
+        ][["Risk Metric trigger", "Estimated BTC price", "Historical range", "Episodes"]].copy()
+        risk_price_table["Estimated BTC price"] = risk_price_table["Estimated BTC price"].map(
+            lambda value: "N/E" if pd.isna(value) or not np.isfinite(value) else f"${value:,.0f}"
+        )
+        risk_price_table["Risk Metric trigger"] = risk_price_table["Risk Metric trigger"].map(lambda value: f"{value:.2f}")
+        st.dataframe(risk_price_table, use_container_width=True, hide_index=True)
+        st.caption(
+            "Both tables use the same historical-cycle method as Cycle Forecast · Profit Taker. "
+            "For each upward crossing, BTC price is measured against the trailing 365-day low at that date; "
+            "the historical median multiple is applied to the current trailing 365-day low. "
+            "The regional ranges are bounded by these same historical trigger estimates. "
+            "N/E means there are fewer than two independent historical episodes; no price is invented. "
+            "These are historical analogs, not forecasts or guaranteed targets."
+        )
     else:
-        st.info("Insufficient history to estimate price ranges from the available indicators.")
+        st.info("Insufficient historical Risk Metric crossings to estimate regional price ranges.")
     if score_history.get("error"):
         st.warning(f"Could not save score history locally: {score_history['error']}")
     lth_value = latest.get("lth_realized_price", np.nan)
@@ -2532,7 +2819,7 @@ with tabs[9]:
             f'<div style="background:#121e31;border:1px solid #26364d;border-radius:11px;'
             f'padding:12px 14px;min-height:112px;">'
             f'<div style="font-size:.76rem;color:#9fb0c6;margin-bottom:5px;">{label}</div>'
-            f'<div style="font-family:Manrope,sans-serif;font-size:1.55rem;font-weight:600;color:#f8fafc;line-height:1.2;">{fmt(ref_value, "usd")}</div>'
+            f'<div style="font-family:Manrope,sans-serif;font-size:1.55rem;font-weight:500;color:#f8fafc;line-height:1.2;">{fmt(ref_value, "usd")}</div>'
             f'<div style="display:inline-block;margin-top:7px;padding:3px 8px;border-radius:6px;'
             f'background:{badge_bg};color:{badge_fg};font-size:.78rem;font-weight:600;">{delta_text}</div></div>',
             unsafe_allow_html=True,
@@ -2713,7 +3000,7 @@ with tabs[7]:
             show["Distance vs BTC"] = ((pd.to_numeric(show["Price"], errors="coerce") / current_price) - 1.0) * 100.0
             show["Price"]=show["Price"].map(lambda x:f"${x:,.0f}")
             show["Distance vs BTC"] = show["Distance vs BTC"].map(lambda x:f"{x:+.2f}%" if pd.notna(x) else "N/D")
-            st.dataframe(show.style.map(lambda _: "color: #dc6666; font-weight: 600;", subset=["Distance vs BTC"]),use_container_width=True,hide_index=True)
+            st.dataframe(show.style.map(lambda _: "color: #dc6666; font-weight: 500;", subset=["Distance vs BTC"]),use_container_width=True,hide_index=True)
     with right:
         st.markdown("#### Resistance levels")
         if resistances.empty: st.info("No valid resistance levels above the current price.")
@@ -2722,7 +3009,7 @@ with tabs[7]:
             show["Distance vs BTC"] = ((pd.to_numeric(show["Price"], errors="coerce") / current_price) - 1.0) * 100.0
             show["Price"]=show["Price"].map(lambda x:f"${x:,.0f}")
             show["Distance vs BTC"] = show["Distance vs BTC"].map(lambda x:f"{x:+.2f}%" if pd.notna(x) else "N/D")
-            st.dataframe(show.style.map(lambda _: "color: #36b37e; font-weight: 600;", subset=["Distance vs BTC"]),use_container_width=True,hide_index=True)
+            st.dataframe(show.style.map(lambda _: "color: #36b37e; font-weight: 500;", subset=["Distance vs BTC"]),use_container_width=True,hide_index=True)
     st.markdown("#### Suggested liquidity pools · forward horizons")
     liquidity_ranges=forward_liquidity_ranges(data,current_price)
     if not liquidity_ranges.empty and liquidity_ranges["Lower pool"].notna().any():
@@ -2741,9 +3028,295 @@ with tabs[7]:
         st.warning(f"Liquidation map indisponível: {liq_error}")
     st.warning("These are weekly/monthly liquidity zones for scenario planning, not guaranteed resting orders or a complete exchange liquidation map. The free liquidation feed is partial (tracked DEX positions); use position sizing and independent risk limits.")
 
-# CYCLE FORECAST — experimental supervised model
+# CYCLE FORECAST — profit taker and cycle outlook
 with tabs[10]:
-    st.subheader("Cycle Forecast · Experimental")
+    st.subheader("Cycle Forecast · Profit Taker")
+    st.caption(
+        "Plan staged BTC sales as the Risk Metric rises. The calculator estimates historical price levels for each trigger, "
+        "keeps your never-sell BTC reserve separate, and models proceeds, debt repayment and profit/loss against your average cost."
+    )
+    st.markdown("#### Risk Metric · Staged BTC take-profit planner")
+
+    st.markdown("""
+    <style>
+    /* Keep number fields keyboard-editable, but hide the mouse stepper controls. */
+    div[data-testid="stForm"] button[data-testid="stNumberInputStepDown"],
+    div[data-testid="stForm"] button[data-testid="stNumberInputStepUp"],
+    div[data-testid="stForm"] button[aria-label="Decrement"],
+    div[data-testid="stForm"] button[aria-label="Increment"] {
+        display: none !important;
+    }
+    div[data-testid="stForm"] button[kind="primary"] {
+        background: #239b65 !important;
+        border-color: #239b65 !important;
+        color: #ffffff !important;
+    }
+    div[data-testid="stForm"] button[kind="primary"]:hover {
+        background: #1d8054 !important;
+        border-color: #1d8054 !important;
+    }
+    div[data-testid="stForm"] [data-testid="stTooltipIcon"] button {
+        background: transparent !important;
+        border: 0 !important;
+        color: #aeb9c8 !important;
+    }
+    </style>
+    """, unsafe_allow_html=True)
+
+    with st.form("btc_take_profit_pilot_form"):
+        tp1, tp2 = st.columns(2)
+        with tp1:
+            tp_btc_qty = st.number_input(
+                "BTC Quantity", min_value=0.0, value=1.0, step=0.01, format="%.6f",
+                help="Total BTC currently held before any sales in this plan.",
+            )
+            tp_avg_price = st.number_input(
+                "BTC Average Price (USD)", min_value=0.0, value=0.0, step=100.0, format="%.2f",
+                help="Your average acquisition price per BTC. Enter 0 only if you do not want P&L estimates.",
+            )
+        with tp2:
+            tp_borrowed_cash = st.number_input(
+                "Borrowed Cash (USD)", min_value=0.0, value=0.0, step=100.0, format="%.2f",
+                help="Outstanding DeFi loan principal used to acquire additional BTC. Enter 0 if none.",
+            )
+            tp_hold_pct = st.number_input(
+                "% of BTC to hold, not sell", min_value=0.0, max_value=100.0,
+                value=10.0, step=1.0, format="%.1f",
+                help="This share of your original BTC quantity is permanently excluded from the take-profit ladder.",
+            )
+        tp_submit = st.form_submit_button("Calculate Take Profit Strategy", type="primary")
+
+    if tp_submit:
+        if tp_btc_qty <= 0:
+            st.error("BTC Quantity must be greater than zero.")
+        elif not np.isfinite(r_now):
+            st.error("The current Risk Metric is unavailable; the take-profit ladder cannot be calculated.")
+        elif not np.isfinite(display_price) or display_price <= 0:
+            st.error("Current BTC spot price is unavailable.")
+        else:
+            tp_hold_btc = tp_btc_qty * tp_hold_pct / 100.0
+            tp_sellable_btc = max(0.0, tp_btc_qty - tp_hold_btc)
+            tp_spot = float(display_price)
+            tp_risk = float(r_now)
+
+            # The percentages sum to 100% of the sellable allocation.
+            # Tranches start small and become larger as cycle risk increases.
+            tp_ladder = [
+                (0.50, 5.0),
+                (0.60, 15.0),
+                (0.70, 20.0),
+                (0.80, 25.0),
+                (0.90, 20.0),
+                (0.95, 15.0),
+            ]
+            # Estimate BTC prices with the shared historical-cycle method also
+            # displayed in the Risk Metric tab. This keeps both tabs aligned.
+            trigger_levels = [threshold for threshold, _ in tp_ladder]
+            trigger_prices_df = historical_risk_price_reference(
+                data, risk, trigger_levels,
+                lookback_days=365,
+                min_episodes=2,
+            )
+            trigger_price_map = {}
+            if not trigger_prices_df.empty:
+                trigger_price_map = {
+                    round(float(row["Risk Metric trigger"]), 4): row["Estimated BTC price"]
+                    for _, row in trigger_prices_df.iterrows()
+                }
+
+            tp_rows = []
+            cumulative_btc = 0.0
+            cumulative_gross = 0.0
+            cumulative_cost_basis = 0.0
+            for threshold, allocation_pct in tp_ladder:
+                tranche_btc = tp_sellable_btc * allocation_pct / 100.0
+                cumulative_btc += tranche_btc
+                estimated_price = trigger_price_map.get(round(threshold, 4))
+                ref_row = (
+                    trigger_prices_df.loc[trigger_prices_df["Risk Metric trigger"].round(4) == round(threshold, 4)].iloc[0]
+                    if not trigger_prices_df.empty and (trigger_prices_df["Risk Metric trigger"].round(4) == round(threshold, 4)).any()
+                    else None
+                )
+                historical_range = str(ref_row["Historical range"]) if ref_row is not None else "N/E"
+                historical_episodes = int(ref_row["Episodes"]) if ref_row is not None else 0
+                price_ok = estimated_price is not None and np.isfinite(estimated_price) and estimated_price > 0
+                tranche_proceeds = tranche_btc * float(estimated_price) if price_ok else np.nan
+                if price_ok:
+                    cumulative_gross += tranche_proceeds
+                else:
+                    cumulative_gross = np.nan
+                tranche_cost_basis = tranche_btc * tp_avg_price if tp_avg_price > 0 else np.nan
+                if tp_avg_price > 0:
+                    cumulative_cost_basis += tranche_cost_basis
+                debt_repaid = min(tp_borrowed_cash, cumulative_gross) if np.isfinite(cumulative_gross) else np.nan
+                debt_remaining = max(0.0, tp_borrowed_cash - debt_repaid) if np.isfinite(debt_repaid) else np.nan
+                net_after_debt = cumulative_gross - debt_repaid if np.isfinite(debt_repaid) else np.nan
+                realized_pnl = cumulative_gross - cumulative_cost_basis if tp_avg_price > 0 and np.isfinite(cumulative_gross) else np.nan
+                surplus_after_debt_and_basis = (
+                    cumulative_gross - tp_borrowed_cash - cumulative_cost_basis
+                    if tp_avg_price > 0 and np.isfinite(cumulative_gross) else np.nan
+                )
+                is_active = tp_risk >= threshold
+                tp_rows.append({
+                    "Risk Metric trigger": f"{threshold:.2f}",
+                    "Allocation of sellable BTC": f"{allocation_pct:.0f}%",
+                    "Estimated BTC price at trigger": float(estimated_price) if price_ok else np.nan,
+                    "BTC sell quantity": tranche_btc,
+                    # Retained internally for cumulative projection calculations;
+                    # the presentation layer drops this column from the visible table.
+                    "Cumulative BTC sold": cumulative_btc,
+                    "Profit vs average price": (
+                        tranche_btc * (float(estimated_price) - tp_avg_price)
+                        if price_ok and tp_avg_price > 0 else np.nan
+                    ),
+                    "% Profit vs average price": (
+                        (float(estimated_price) / tp_avg_price - 1.0) * 100.0
+                        if price_ok and tp_avg_price > 0 else np.nan
+                    ),
+                    "Cumulative gross proceeds": cumulative_gross,
+                    "Debt repaid": debt_repaid,
+                    "Debt remaining": debt_remaining,
+                    "Cash after debt repayment": net_after_debt,
+                    "Realized P&L vs cost basis": realized_pnl,
+                    "Surplus after debt + cost basis": surplus_after_debt_and_basis,
+                    "Status": "Reached" if is_active else "Pending",
+                })
+
+            active_rows = [row for row, (threshold, _) in zip(tp_rows, tp_ladder) if tp_risk >= threshold]
+            active_count = len(active_rows)
+            latest_active = active_rows[-1] if active_rows else None
+            current_target_btc = float(latest_active["Cumulative BTC sold"]) if latest_active else 0.0
+            current_target_proceeds = float(latest_active["Cumulative gross proceeds"]) if latest_active and np.isfinite(latest_active["Cumulative gross proceeds"]) else 0.0
+            current_debt_repaid = min(tp_borrowed_cash, current_target_proceeds)
+            current_debt_remaining = max(0.0, tp_borrowed_cash - current_debt_repaid)
+            current_net_cash = max(0.0, current_target_proceeds - current_debt_repaid)
+            current_realized_pnl = (
+                current_target_proceeds - current_target_btc * tp_avg_price
+                if tp_avg_price > 0 and latest_active is not None else None
+            )
+            current_surplus_after_debt_and_basis = (
+                current_target_proceeds - tp_borrowed_cash - current_target_btc * tp_avg_price
+                if tp_avg_price > 0 and latest_active is not None else None
+            )
+            next_trigger = next((threshold for threshold in tp_ladder if tp_risk < threshold[0]), None)
+
+            current_unrealized_pnl = (
+                (tp_spot - tp_avg_price) * tp_sellable_btc
+                if tp_avg_price > 0 else None
+            )
+            st.markdown("##### Position snapshot")
+            p1, p2, p3 = st.columns(3)
+            p1.metric("BTC reserved · never sell", f"{tp_hold_btc:.6f} BTC",
+                      help="This amount is permanently excluded from every take-profit tranche.")
+            p2.metric("BTC available for sale", f"{tp_sellable_btc:.6f} BTC")
+            p3.metric(
+                "Current profit / loss on sellable BTC",
+                f"${current_unrealized_pnl:,.2f}" if current_unrealized_pnl is not None else "Enter average price",
+                delta=(f"{((tp_spot / tp_avg_price) - 1) * 100:+.2f}% vs average cost"
+                       if tp_avg_price > 0 else None),
+                delta_color="normal",
+                help="Unrealized profit or loss at the current BTC spot price, calculated only on BTC available for sale (excluding the never-sell reserve)."
+            )
+
+            st.markdown("##### Current Risk Metric assessment")
+            if active_count:
+                st.success(
+                    f"Risk Metric {tp_risk:.3f}: {active_count} of 6 tranches reached. "
+                    f"Cumulative target: {current_target_btc:.6f} BTC. "
+                    "The proceeds shown use the modeled price at each trigger."
+                )
+            else:
+                st.info(
+                    f"Risk Metric {tp_risk:.3f}: no take-profit tranche reached. "
+                    f"The first trigger is {tp_ladder[0][0]:.2f}; current plan suggests no sale yet."
+                )
+
+            # Forward projection through Risk Metric 0.80, including the 0.50,
+            # 0.60, 0.70 and 0.80 tranches.
+            target_080_rows = [
+                row for row in tp_rows
+                if float(row["Risk Metric trigger"]) <= 0.80
+            ]
+            target_080_btc = float(target_080_rows[-1]["Cumulative BTC sold"]) if target_080_rows else 0.0
+            target_080_gross = (
+                float(target_080_rows[-1]["Cumulative gross proceeds"])
+                if target_080_rows and np.isfinite(target_080_rows[-1]["Cumulative gross proceeds"]) else None
+            )
+            target_080_debt_repaid = min(tp_borrowed_cash, target_080_gross) if target_080_gross is not None else None
+            target_080_debt_remaining = max(0.0, tp_borrowed_cash-target_080_debt_repaid) if target_080_debt_repaid is not None else None
+            target_080_cost = target_080_btc * tp_avg_price if tp_avg_price > 0 else None
+            target_080_profit = (
+                target_080_gross - tp_borrowed_cash - target_080_cost
+                if target_080_gross is not None and target_080_cost is not None else None
+            )
+            target_080_profit_pct = (
+                ((target_080_gross - target_080_cost) / target_080_cost) * 100.0
+                if target_080_gross is not None and target_080_cost is not None and target_080_cost > 0
+                else None
+            )
+            target_080_cash_after_debt = (
+                target_080_gross-target_080_debt_repaid
+                if target_080_gross is not None and target_080_debt_repaid is not None else None
+            )
+
+            st.markdown("##### Projection if Risk Metric reaches 0.80")
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Cumulative BTC sold by 0.80", f"{target_080_btc:.6f} BTC")
+            k2.metric("Estimated profit proceeds by 0.80", f"${target_080_gross:,.2f}" if target_080_gross is not None else "N/E")
+            k3.metric("Total profit % by 0.80", f"{target_080_profit_pct:+.2f}%" if target_080_profit_pct is not None else "N/E",
+                      help="Cumulative modeled sale profit through the 0.80 tranche divided by the acquisition cost of BTC sold. Excludes loan principal; debt is shown separately as a cash-flow liability.")
+            k4.metric("Net profit after full debt + cost", f"${target_080_profit:,.2f}" if target_080_profit is not None else "N/E",
+                      help="Cumulative modeled proceeds through the 0.80 tranche, minus the full entered loan principal and the average acquisition cost of BTC sold. Requires BTC Average Price greater than zero.")
+
+            d1, d2 = st.columns(2)
+            d1.metric("Sellable BTC remaining at 0.80", f"{max(0.0,tp_sellable_btc-target_080_btc):.6f} BTC")
+            d2.metric("Cash after debt repayment", f"${target_080_cash_after_debt:,.2f}" if target_080_cash_after_debt is not None else "N/E")
+            st.caption(
+                "These are forward scenario values through Risk Metric 0.80, including sales scheduled at 0.50, 0.60, 0.70 and 0.80 (65% of sellable BTC cumulatively). "
+                "The next scheduled sale is at 0.90. Prices are anchored to historical BTC/Risk Metric episodes and the current 365-day low."
+            )
+
+            tp_table = pd.DataFrame(tp_rows)
+            tp_table = tp_table.drop(
+                columns=["Historical price range", "Debt repaid", "Tranche proceeds", "Cumulative BTC sold"],
+                errors="ignore",
+            )
+            tp_table = tp_table.rename(columns={
+                "BTC in tranche": "BTC sell quantity",
+            })
+            for col in ["Estimated BTC price at trigger", "Profit vs average price", "Cumulative gross proceeds",
+                        "Debt remaining", "Cash after debt repayment",
+                        "Realized P&L vs cost basis", "Surplus after debt + cost basis"]:
+                if col in tp_table.columns:
+                    tp_table[col] = tp_table[col].map(
+                        lambda x: "N/E" if pd.isna(x) else f"${x:,.2f}"
+                    )
+            if "% Profit vs average price" in tp_table.columns:
+                tp_table["% Profit vs average price"] = tp_table["% Profit vs average price"].map(
+                    lambda x: "N/E" if pd.isna(x) else f"{x:+.2f}%"
+                )
+            if "BTC sell quantity" in tp_table.columns:
+                tp_table["BTC sell quantity"] = tp_table["BTC sell quantity"].map(lambda x: f"{x:.6f}")
+            st.dataframe(tp_table, use_container_width=True, hide_index=True)
+            st.caption(
+                "Price estimates use historical upward crossings of each Risk Metric level. For each past crossing, "
+                "the BTC price is measured against the trailing 365-day low; the median historical multiple and "
+                "25th–75th percentile range are applied to the current trailing 365-day low. At least two "
+                "independent historical episodes are required; otherwise the price is shown as N/E. These are "
+                "historical analog scenarios, not guaranteed future prices. "
+                 "All BTC sale quantities are calculated only from the sellable allocation; "
+                "the never-sell reserve is excluded. 'Profit vs average price' is the tranche's modeled dollar gain/loss, "
+                "and '% Profit vs average price' is that gain/loss divided by its acquisition cost. "
+                "Debt repayment is applied sequentially to cumulative modeled sale proceeds. 'Realized P&L vs cost "
+                "basis' subtracts the average acquisition cost of BTC sold; 'Surplus after debt + cost basis' also "
+                "subtracts the full entered loan principal to show a conservative cash-surplus view. Interest, fees, "
+                "taxes, collateral rules and previous sales are not modeled. N/E means the model did not find a "
+                "supported crossing for that Risk Metric trigger."
+            )
+
+    else:
+        st.info("Enter your position details and calculate the ladder to see the staged take-profit plan.")
+
     st.caption(
         "A data-driven companion to the existing cycle scores. The model estimates forward outcome risk, "
         "not the exact date or price of a cycle bottom or top."
@@ -2843,4 +3416,3 @@ with tabs[10]:
         "AUC and Brier scores describe one historical holdout and do not guarantee future performance. "
         "Do not interpret these outputs as investment advice or calibrated certainty."
     )
-
