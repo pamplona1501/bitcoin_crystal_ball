@@ -25,7 +25,6 @@ st.set_page_config(
     page_title="Bitcoin On-Chain",
     page_icon="₿",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
 API_BASE = "https://data.explore21.com/v1"
@@ -120,41 +119,24 @@ st.markdown("""
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap');
 .stApp { background:#0b1220; color:#e5e7eb; font-family:'DM Sans',sans-serif; }
 [data-testid="stHeader"] { background:rgba(11,18,32,.92); }
-[data-testid="stSidebar"] { background:#111b2d; border-right:1px solid #26364d; }
-[data-testid="stSidebar"] [data-testid="stButton"] > button {
-    width:100%; min-height:2.35rem; border-radius:9px;
-    justify-content:flex-start; text-align:left; padding:.48rem .72rem;
-    border:1px solid #26364d; background:#142238; color:#c7d2e2;
-    font-weight:550; transition:background .15s ease,border-color .15s ease;
-}
-[data-testid="stSidebar"] [data-testid="stButton"] > button:hover {
-    border-color:#607b9c; background:#1b2d46; color:#f8fafc;
-}
-[data-testid="stSidebar"] [data-testid="stButton"] > button[kind="primary"] {
-    background:#f59e0b; border-color:#f59e0b; color:#101827; font-weight:700;
-}
-[data-testid="stSidebar"] [data-testid="stExpander"] {
-    border:1px solid #26364d; border-radius:9px; background:#121e31;
-    margin:.24rem 0;
-}
-[data-testid="stSidebar"] [data-testid="stExpander"] summary {
-    color:#d5dfed; font-weight:650;
-}
-[data-testid="stSidebar"] [data-testid="stExpander"] details[open] {
-    border-color:#405a78;
-}
-[data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stVerticalBlock"] {
-    gap:.35rem;
-}
 [data-testid="stMetric"] { background:linear-gradient(145deg,#142238,#101b2c); border:1px solid #2a3b54; padding:13px 15px; border-radius:13px; }
 [data-testid="stMetricLabel"] { color:#aabbd0; font-size:.82rem; }
 [data-testid="stMetricValue"] { color:#f8fafc; font-family:'Manrope',sans-serif; font-size:clamp(1.15rem,1.8vw,1.75rem); line-height:1.15; }
 h1,h2,h3 { color:#f8fafc; font-family:'Manrope',sans-serif !important; letter-spacing:-.02em; }
 .small-muted { color:#91a1b7; font-size:.86rem; }
 div[data-testid="stAlert"] { border-radius:11px; }
-.stTabs [data-baseweb="tab-list"] { gap:6px; border-bottom:1px solid #26364e; }
-.stTabs [data-baseweb="tab"] { background:#101a2b; border-radius:8px 8px 0 0; padding:9px 13px; }
-.stTabs [aria-selected="true"] { background:#1a2a42 !important; }
+.st-key-main_menu { background:#111b2d; border:1px solid #26364d; border-radius:14px; padding:6px; gap:4px; }
+.st-key-main_menu button { background:transparent; border:1px solid transparent; border-radius:10px; padding:8px 16px; color:#aabbd0; transition:background .15s,color .15s; }
+.st-key-main_menu button p { font-family:'DM Sans',sans-serif; font-size:.95rem; font-weight:600; }
+.st-key-main_menu button:hover { background:#1a2a42; border-color:transparent; color:#f8fafc; }
+.st-key-main_menu button[kind="primary"] { background:#f7931a; color:#0b1220; }
+.st-key-main_menu button[kind="primary"]:hover { background:#ffa733; color:#0b1220; }
+.st-key-main_menu button:focus-visible { outline:2px solid #f7931a; outline-offset:2px; }
+[data-testid="stMenuButtonBody"], [data-testid="stMenuButtonBody"] [role="menu"] { background:#111b2d; border-color:#26364d; border-radius:12px; }
+[data-testid="stMenuButtonBody"] [role="menuitem"] { color:#e5e7eb; border-radius:8px; }
+[data-testid="stMenuButtonBody"] [role="menuitem"]:hover, [data-testid="stMenuButtonBody"] [role="menuitem"][data-focused] { background:#1a2a42; }
+[data-testid="stPopoverButton"] { background:#111b2d; border:1px solid #26364d; border-radius:10px; color:#e5e7eb; }
+[data-testid="stPopoverButton"]:hover { background:#1a2a42; border-color:#3a4f6e; color:#f8fafc; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -2232,77 +2214,48 @@ def fetch_next_halving_info() -> dict[str, Any]:
     return result
 
 
-# Sidebar navigation and controls — grouped menu inspired by the compact reference layout.
-tab_names = ["Overview", "Market Bottom", "Market Top", "Risk Metric", "Price Trend Risk",
-             "Cycle Comparison Bottom", "Cycle Comparison Top", "Support & Resistance",
-             "Technical", "Network & Holders", "Cycle Forecast"]
-
-if "dashboard_section" not in st.session_state:
-    st.session_state["dashboard_section"] = "Overview"
-
-def _choose_dashboard_section(name: str) -> None:
-    st.session_state["dashboard_section"] = name
-
-st.sidebar.markdown("## ₿ BITCOIN ON-CHAIN")
-st.sidebar.caption("Bitcoin on-chain & market-cycle analytics")
-
-st.sidebar.button(
-    "Overview",
-    key="nav_overview",
-    type="primary" if st.session_state["dashboard_section"] == "Overview" else "secondary",
-    use_container_width=True,
-    on_click=_choose_dashboard_section,
-    args=("Overview",),
-)
-
-nav_groups = [
-    ("Bottom", [("Market Bottom", "Market Bottom")]),
-    ("Top", [("Market Top", "Market Top")]),
-    ("Risk", [
-        ("Risk Metric", "Risk Metric"),
-        ("Price Trend Risk", "Price Trend Risk"),
-        ("Cycle Comparison Bottom", "Cycle Comparison Bottom"),
-        ("Cycle Comparison Top", "Cycle Comparison Top"),
-    ]),
-    ("Technical", [
-        ("Support & Resistance", "Support & Resistance"),
-        ("Technical Indicators", "Technical"),
-    ]),
-    ("Network", [("Network & Holders", "Network & Holders")]),
-    ("Forecast", [("Cycle Forecast", "Cycle Forecast")]),
-]
-for group_label, items in nav_groups:
-    group_selected = any(st.session_state["dashboard_section"] == target for _, target in items)
-    with st.sidebar.expander(f"{group_label}  {'•' if group_selected else '⌄'}", expanded=group_selected):
-        for label, target in items:
-            st.button(
-                label,
-                key=f"nav_{re.sub(r'[^a-z0-9]+','_',target.lower()).strip('_')}",
-                type="primary" if st.session_state["dashboard_section"] == target else "secondary",
-                use_container_width=True,
-                on_click=_choose_dashboard_section,
-                args=(target,),
-            )
-
-selected_tab = st.session_state["dashboard_section"]
-
-with st.sidebar.expander("⚙ Settings", expanded=False):
+# Header with dashboard settings
+title_col, settings_col = st.columns([5, 1], vertical_alignment="center")
+title_col.title("₿ Bitcoin On-Chain Crystal Ball 🔮")
+with settings_col.popover("⚙ Settings", use_container_width=True):
     range_label = st.selectbox("Historical range", ["2 years", "4 years", "8 years", "All available"], index=3)
-    days = {"2 years": 730, "4 years": 1460, "8 years": 2920, "All available": 6000}
-    start_date = (date.today() - timedelta(days=days[range_label])).isoformat()
     refresh_label = st.selectbox("Automatic refresh", ["Off", "Every 15 minutes", "Every 30 minutes"], index=1)
-    refresh_ms = {"Off": 0, "Every 15 minutes": 15*60*1000, "Every 30 minutes": 30*60*1000}[refresh_label]
-    if refresh_ms:
-        st_autorefresh(interval=refresh_ms, key="btc_dashboard_autorefresh")
-    if st.button("↻ Refresh data", use_container_width=True, key="sidebar_refresh_data"):
+    if st.button("↻ Refresh data", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
-    st.caption("Cache: market / Explore21 5 min · Fear & Greed 6h · scores 15 min · forecast 30 min. Long chart series are visually downsampled; calculations remain daily.")
-    st.caption("All model scores are heuristic historical percentiles, not probabilities.")
-    st.markdown("**Data source**")
-    st.caption("Explore21 public API · BTC spot: Yahoo Finance · LTH Realized Price: Explore21/BGeometrics when available · Global rank: CompaniesMarketCap · Auto refresh: 15/30 min")
+days = {"2 years": 730, "4 years": 1460, "8 years": 2920, "All available": 6000}
+start_date = (date.today() - timedelta(days=days[range_label])).isoformat()
+refresh_ms = {"Off": 0, "Every 15 minutes": 15*60*1000, "Every 30 minutes": 30*60*1000}[refresh_label]
+if refresh_ms:
+    st_autorefresh(interval=refresh_ms, key="btc_dashboard_autorefresh")
 
-st.title("₿ Bitcoin On-Chain Crystal Ball 🔮")
+# Main menu: entries with one section open it directly, the others open a dropdown.
+MENU = {
+    "Overview": ["Overview"],
+    "Bottom": ["Market Bottom", "Cycle Comparison Bottom"],
+    "Top": ["Market Top", "Cycle Comparison Top"],
+    "Risk": ["Risk Metric", "Price Trend Risk"],
+    "Technical": ["Technical", "Support & Resistance"],
+    "Network": ["Network & Holders"],
+    "Forecast": ["Cycle Forecast"],
+}
+
+
+def open_section(widget_key: str, only_section: str | None = None) -> None:
+    st.session_state["section"] = only_section or st.session_state[widget_key]
+
+
+active_section = st.session_state.setdefault("section", "Overview")
+with st.container(horizontal=True, key="main_menu"):
+    for menu_label, menu_sections in MENU.items():
+        menu_key = f"menu_{menu_label.lower()}"
+        menu_type = "primary" if active_section in menu_sections else "secondary"
+        if len(menu_sections) == 1:
+            st.button(menu_label, key=menu_key, type=menu_type,
+                      on_click=open_section, args=(menu_key, menu_sections[0]))
+        else:
+            st.menu_button(menu_label, menu_sections, key=menu_key, type=menu_type,
+                           on_click=open_section, args=(menu_key,))
 
 with st.spinner("Fetching Bitcoin history from Explore21…"):
     data, metadata, errors = load_market_data(start_date)
@@ -2383,10 +2336,10 @@ risk_name, risk_color = regime(r_now)
 risk_action, action_color = regime_action(r_now)
 score_history = record_and_read_score_history(b_now, t_now, r_now)
 
-# Main content is rendered from the selected sidebar section.
+# Main content is rendered from the section selected in the main menu.
 
 # OVERVIEW
-if selected_tab == "Overview":
+if active_section == "Overview":
     st.subheader("Market Overview")
     price_delta = f"{change_24h:+.2f}% · 24h" if change_24h is not None and np.isfinite(change_24h) else "—"
     mstr_delta = f"{mstr_change_24h:+.2f}% · 24h" if mstr_change_24h is not None and np.isfinite(mstr_change_24h) else "—"
@@ -2519,7 +2472,7 @@ if selected_tab == "Overview":
         col.metric(label, fmt(value, unit))
 
 # BOTTOM
-if selected_tab == "Market Bottom":
+if active_section == "Market Bottom":
     st.subheader("Market Bottom Signals")
     st.caption("Focus: historically depressed valuation, holder losses and miner stress. A signal is context, not a confirmed bottom.")
     bottom_current_col, bottom_history_col = st.columns([1.15, 1])
@@ -2562,7 +2515,7 @@ if selected_tab == "Market Bottom":
 
 
 # TOP
-if selected_tab == "Market Top":
+if active_section == "Market Top":
     st.subheader("Market Top Signals")
     st.caption("Focus: elevated valuation, broad unrealized profits and overheated cycle momentum.")
     top_current_col, top_history_col, ath_col = st.columns(3)
@@ -2625,7 +2578,7 @@ if selected_tab == "Market Top":
         st.plotly_chart(bandfig,use_container_width=True, key="btc_plotly_19")
 
 # RISK
-if selected_tab == "Risk Metric":
+if active_section == "Risk Metric":
     st.subheader("BTC Risk Metric")
     st.caption(f"Transparent heuristic model using the same indicators and weights. Current regime: {risk_name} · {risk_action}. This is not the proprietary Into The Cryptoverse indicator.")
     st.metric("Current Risk Metric", f"{r_now:.3f}" if pd.notna(r_now) else "—", f"{risk_name} · {risk_action}")
@@ -2760,7 +2713,7 @@ if selected_tab == "Risk Metric":
     st.warning("The score is not a calibrated probability, price target, or buy/sell recommendation. Correlated indicators may reinforce the same underlying signal.")
 
 # PRICE TREND RISK — port of Bitcoin-Risk-Metric-V2's price/SMA model
-if selected_tab == "Price Trend Risk":
+if active_section == "Price Trend Risk":
     st.subheader("Price Trend Risk")
     st.caption("A separate price-trend model based on BTC's distance from its 374-day moving average. It does not replace the existing on-chain Risk Metric.")
     try:
@@ -2885,7 +2838,7 @@ def rsi_state(value: Any) -> tuple[str, str]:
 
 
 # TECHNICAL
-if selected_tab == "Technical":
+if active_section == "Technical":
     st.subheader("Technical & Cycle Indicators")
     tech_cols = st.columns(4)
     for col, label, key in [
@@ -2976,7 +2929,7 @@ if selected_tab == "Technical":
         st.caption("This regression is refitted to the selected history window. It is not a canonical or fixed Power Law model.")
 
 # NETWORK & HOLDERS
-if selected_tab == "Network & Holders":
+if active_section == "Network & Holders":
     st.subheader("Network & Holder Behaviour")
     st.caption("Some network metrics are not included in the initial Explore21 mapping. They will be connected after confirming the current catalogue IDs.")
     n1, n2 = st.columns(2)
@@ -3068,7 +3021,7 @@ if selected_tab == "Network & Holders":
 
 
 # CYCLE COMPARISON — bottom
-if selected_tab == "Cycle Comparison Bottom":
+if active_section == "Cycle Comparison Bottom":
     st.subheader("Cycle Comparison Bottom")
     st.caption("Historical cycle overlays and a bottom likelihood proxy aligned to the current composite score.")
     probability, sample_n, current_score = historical_bottom_probability(data, bottom)
@@ -3116,7 +3069,7 @@ if selected_tab == "Cycle Comparison Bottom":
         st.info("Insufficient completed historical analogues to produce a bottom price range.")
     st.warning("The percentage follows the Bottom Composite (0–100); it is a cycle-condition indicator, not a calibrated statistical probability or confirmation of a bottom.")
 
-if selected_tab == "Cycle Comparison Top":
+if active_section == "Cycle Comparison Top":
     st.subheader("Cycle Comparison Top")
     st.caption("Compares cycle tops and presents a likelihood proxy aligned with the current Top Composite.")
     probability_top, sample_top, current_top_score = historical_event_probability(data, cycle_top_score, "top")
@@ -3140,7 +3093,7 @@ if selected_tab == "Cycle Comparison Top":
         st.info("Insufficient completed historical analogues to produce a future top price range.")
     st.warning("The percentage follows the Top Composite (0–100); it is a cycle-condition indicator, not a calibrated statistical probability or confirmation of a top.")
 
-if selected_tab == "Support & Resistance":
+if active_section == "Support & Resistance":
     st.subheader("Support & Resistance Map")
     st.caption("Confluence of price structure, volume, moving averages and on-chain cost-basis levels. The liquidation layer is an additional reference when the source is available.")
     liq_above, liq_below, liq_source = [], [], "Unavailable"
@@ -3257,7 +3210,7 @@ if selected_tab == "Support & Resistance":
     st.warning("These are weekly/monthly liquidity zones for scenario planning, not guaranteed resting orders or a complete exchange liquidation map. The free liquidation feed is partial (tracked DEX positions); use position sizing and independent risk limits.")
 
 # CYCLE FORECAST — profit taker and cycle outlook
-if selected_tab == "Cycle Forecast":
+if active_section == "Cycle Forecast":
     st.subheader("Cycle Forecast · Profit Taker")
     st.caption(
         "Plan staged BTC sales as the Risk Metric rises. The calculator estimates historical price levels for each trigger, "
@@ -3645,3 +3598,8 @@ if selected_tab == "Cycle Forecast":
         "AUC and Brier scores describe one historical holdout and do not guarantee future performance. "
         "Do not interpret these outputs as investment advice or calibrated certainty."
     )
+
+with st.expander("About the data", expanded=False):
+    st.caption("Explore21 public API · BTC spot: Yahoo Finance · LTH Realized Price: Explore21/BGeometrics when available · Global rank: CompaniesMarketCap · Auto refresh: 15/30 min")
+    st.caption("Cache: market / Explore21 5 min · Fear & Greed 6h · scores 15 min · forecast 30 min. Long chart series are visually downsampled; calculations remain daily.")
+    st.caption("All model scores are heuristic historical percentiles, not probabilities.")
