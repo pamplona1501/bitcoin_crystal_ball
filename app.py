@@ -2302,7 +2302,7 @@ with st.sidebar.expander("⚙ Settings", expanded=False):
     st.markdown("**Data source**")
     st.caption("Explore21 public API · BTC spot: Yahoo Finance · LTH Realized Price: Explore21/BGeometrics when available · Global rank: CompaniesMarketCap · Auto refresh: 15/30 min")
 
-st.title("₿ Bitcoin On-Chain Crystal Ball")
+st.title("₿ Bitcoin On-Chain Crystal Ball 🔮")
 
 with st.spinner("Fetching Bitcoin history from Explore21…"):
     data, metadata, errors = load_market_data(start_date)
