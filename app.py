@@ -125,6 +125,9 @@ st.markdown("""
 h1,h2,h3 { color:#f8fafc; font-family:'Manrope',sans-serif !important; letter-spacing:-.02em; }
 .small-muted { color:#91a1b7; font-size:.86rem; }
 div[data-testid="stAlert"] { border-radius:11px; }
+/* Streamlit pulls text blocks up by 1rem to offset paragraph margins; HTML cards have none, so restore the gap. */
+[data-testid="stMarkdownContainer"]:has(> .dash-card) { margin-bottom:0; }
+[data-testid="stMarkdownContainer"]:has(> .dash-card.with-note, > .overview-metric-grid) { margin-bottom:-.5rem; }
 .st-key-main_menu { background:#111b2d; border:1px solid #26364d; border-radius:14px; padding:6px; gap:4px; }
 .st-key-main_menu button { background:transparent; border:1px solid transparent; border-radius:10px; padding:8px 16px; color:#aabbd0; transition:background .15s,color .15s; }
 .st-key-main_menu button p { font-family:'DM Sans',sans-serif; font-size:.95rem; font-weight:600; }
@@ -2477,12 +2480,13 @@ if active_section == "Market Bottom":
     st.caption("Focus: historically depressed valuation, holder losses and miner stress. A signal is context, not a confirmed bottom.")
     bottom_current_col, bottom_history_col = st.columns([1.15, 1])
     bottom_current_col.metric("Bottom Score", f"{b_now:.1f}/100" if pd.notna(b_now) else "—",
-                              help="Higher means more of the available indicators are in their own lower historical percentiles.")
+                              help="Higher means more of the available indicators are in their own lower historical percentiles.",
+                              height="stretch")
     year_bottom = score_history.get("bottom_year")
     bottom_high_value, bottom_high_date = current_inclusive_year_high(year_bottom, b_now)
     bottom_history_col.metric(f"Highest Bottom Score · {datetime.now().year}",
                               f"{bottom_high_value:.1f}/100" if bottom_high_value is not None else "Collecting…",
-                              bottom_high_date)
+                              bottom_high_date, height="stretch")
     bottom_items = [
         ("mvrv_z", "MVRV Z-Score", "number", "Lower historical readings have often appeared during deep bear-market conditions."),
         ("mvrv", "MVRV Ratio", "multiple", "Below or near 1 indicates market value near/below aggregate realized value."),
@@ -2495,14 +2499,15 @@ if active_section == "Market Bottom":
         ("price_vs_200w", "Price / 200W MA", "multiple", "Below 1 means price is under its 200-week average."),
         ("rsi_weekly", "Weekly RSI (14)", "number", "Low weekly RSI can indicate deeply oversold momentum."),
     ]
-    grid = st.columns(3)
     for i, (key, label, unit, help_text) in enumerate(bottom_items):
+        if i % 3 == 0:  # one set of columns per row keeps the rows aligned
+            grid = st.columns(3)
         val = latest.get(key, np.nan)
         signal_key = "price_vs_200w" if key == "ma_200w" else key
         state, state_label, state_color = indicator_signal(signal_key, latest, components)
         value_text = fmt(val, unit)
         grid[i % 3].markdown(
-            f'<div style="background:#121e31;border:1px solid {state_color};border-left:5px solid {state_color};'
+            f'<div class="dash-card with-note" style="background:#121e31;border:1px solid {state_color};border-left:5px solid {state_color};'
             f'padding:12px 14px;border-radius:11px;min-height:112px;">'
             f'<div style="font-size:.76rem;color:#9fb0c6;margin-bottom:5px;">{label}</div>'
             f'<div style="font-size:1.55rem;font-weight:700;color:#f8fafc;">{value_text}</div>'
@@ -2520,18 +2525,20 @@ if active_section == "Market Top":
     st.caption("Focus: elevated valuation, broad unrealized profits and overheated cycle momentum.")
     top_current_col, top_history_col, ath_col = st.columns(3)
     top_current_col.metric("Top Score", f"{t_now:.1f}/100" if pd.notna(t_now) else "—",
-                           help="Higher means more of the available indicators are in their own upper historical percentiles.")
+                           help="Higher means more of the available indicators are in their own upper historical percentiles.",
+                           height="stretch")
     year_top = score_history.get("top_year")
     top_high_value, top_high_date = current_inclusive_year_high(year_top, t_now)
     top_history_col.metric(f"Highest Top Score · {datetime.now().year}",
                            f"{top_high_value:.1f}/100" if top_high_value is not None else "Collecting…",
-                           top_high_date)
+                           top_high_date, height="stretch")
     if btc_ath_value is not None and btc_ath_date is not None:
         ath_col.metric("Bitcoin All-Time High", fmt(btc_ath_value, "usd"),
                        pd.Timestamp(btc_ath_date).strftime("%d %b %Y"),
-                       help=f"All-time intraday high, independent of the selected historical range. Source: {btc_ath_source}.")
+                       help=f"All-time intraday high, independent of the selected historical range. Source: {btc_ath_source}.",
+                       height="stretch")
     else:
-        ath_col.metric("Bitcoin All-Time High", "N/A", "ATH provider unavailable")
+        ath_col.metric("Bitcoin All-Time High", "N/A", "ATH provider unavailable", height="stretch")
     top_items = [
         ("mvrv", "MVRV Ratio", "multiple"),
         ("mvrv_z", "MVRV Z-Score", "number"),
@@ -2541,12 +2548,13 @@ if active_section == "Market Top":
         ("pi_cycle_ratio", "Pi Cycle Top Ratio", "multiple"),
         ("rsi_weekly", "Weekly RSI", "number"),
     ]
-    cols = st.columns(3)
     for i, (key, label, unit) in enumerate(top_items):
+        if i % 3 == 0:
+            cols = st.columns(3)
         state, state_label, state_color = indicator_signal(key, latest, components)
         value_text = fmt(latest.get(key), unit)
         cols[i % 3].markdown(
-            f'<div style="background:#121e31;border:1px solid {state_color};border-left:5px solid {state_color};'
+            f'<div class="dash-card" style="background:#121e31;border:1px solid {state_color};border-left:5px solid {state_color};'
             f'padding:12px 14px;border-radius:11px;min-height:112px;">'
             f'<div style="font-size:.76rem;color:#9fb0c6;margin-bottom:5px;">{label}</div>'
             f'<div style="font-size:1.55rem;font-weight:700;color:#f8fafc;">{value_text}</div>'
@@ -2998,7 +3006,7 @@ if active_section == "Network & Holders":
         else:
             delta_text, badge_bg, badge_fg = "—", "rgba(148,163,184,.14)", "#9fb0c6"
         col.markdown(
-            f'<div style="background:#121e31;border:1px solid #26364d;border-radius:11px;'
+            f'<div class="dash-card with-note" style="background:#121e31;border:1px solid #26364d;border-radius:11px;'
             f'padding:12px 14px;min-height:112px;">'
             f'<div style="font-size:.76rem;color:#9fb0c6;margin-bottom:5px;">{label}</div>'
             f'<div style="font-family:Manrope,sans-serif;font-size:1.55rem;font-weight:500;color:#f8fafc;line-height:1.2;">{fmt(ref_value, "usd")}</div>'
@@ -3113,7 +3121,7 @@ if active_section == "Support & Resistance":
 
     def sr_metric_card(column, label, value, delta, color, background, note=None):
         column.markdown(
-            f'<div style="background:#121e31;border:1px solid #26364d;border-radius:11px;'
+            f'<div class="dash-card{" with-note" if note else ""}" style="background:#121e31;border:1px solid #26364d;border-radius:11px;'
             f'padding:14px 16px;min-height:112px;">'
             f'<div style="font-size:.78rem;color:#9fb0c6;margin-bottom:5px;">{label}</div>'
             f'<div style="font-family:Manrope,sans-serif;font-size:1.75rem;font-weight:600;color:#f8fafc;line-height:1.2;">{value}</div>'
