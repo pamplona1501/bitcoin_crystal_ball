@@ -121,6 +121,18 @@ st.markdown("""
 .stApp { background:#0b1220; color:#e5e7eb; font-family:'DM Sans',sans-serif; }
 [data-testid="stHeader"] { background:rgba(11,18,32,.92); }
 [data-testid="stSidebar"] { background:#111b2d; border-right:1px solid #26364d; }
+[data-testid="stSidebar"] [role="radiogroup"] { gap: .12rem; }
+[data-testid="stSidebar"] [role="radiogroup"] label {
+    padding: .38rem .55rem; border-radius: 7px; margin: 0;
+    color: #c7d2e2; border: 1px solid transparent;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+    background: rgba(88,166,255,.13); border-color: #314967;
+    color: #f0f5ff; font-weight: 650;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:hover {
+    background: rgba(88,166,255,.08);
+}
 [data-testid="stMetric"] { background:linear-gradient(145deg,#142238,#101b2c); border:1px solid #2a3b54; padding:13px 15px; border-radius:13px; }
 [data-testid="stMetricLabel"] { color:#aabbd0; font-size:.82rem; }
 [data-testid="stMetricValue"] { color:#f8fafc; font-family:'Manrope',sans-serif; font-size:clamp(1.15rem,1.8vw,1.75rem); line-height:1.15; }
@@ -2051,8 +2063,23 @@ def fetch_next_halving_info() -> dict[str, Any]:
     return result
 
 
-# Sidebar controls
+# Sidebar navigation and controls
+tab_names = ["Overview", "Market Bottom", "Market Top", "Risk Metric", "Price Trend Risk",
+             "Cycle Comparison Bottom", "Cycle Comparison Top", "Support & Resistance",
+             "Technical", "Network & Holders", "Cycle Forecast"]
 st.sidebar.markdown("## ₿ BITCOIN ON-CHAIN")
+st.sidebar.caption("Bitcoin on-chain & market-cycle analytics")
+st.sidebar.markdown("### Dashboard")
+selected_tab = st.sidebar.radio(
+    "Dashboard sections",
+    tab_names,
+    index=0,
+    key="dashboard_section",
+    label_visibility="collapsed",
+)
+st.sidebar.markdown("---")
+st.sidebar.markdown("### Settings")
+("## ₿ BITCOIN ON-CHAIN")
 st.sidebar.caption("Bitcoin on-chain & market-cycle analytics")
 range_label = st.sidebar.selectbox("Historical range", ["2 years", "4 years", "8 years", "All available"], index=3)
 days = {"2 years": 730, "4 years": 1460, "8 years": 2920, "All available": 6000}
@@ -2154,10 +2181,10 @@ risk_name, risk_color = regime(r_now)
 risk_action, action_color = regime_action(r_now)
 score_history = record_and_read_score_history(b_now, t_now, r_now)
 
-tabs = st.tabs(["Overview", "Market Bottom", "Market Top", "Risk Metric", "Price Trend Risk", "Cycle Comparison Bottom", "Cycle Comparison Top", "Support & Resistance", "Technical", "Network & Holders", "Cycle Forecast"])
+# Main content is rendered from the selected sidebar section.
 
 # OVERVIEW
-with tabs[0]:
+if selected_tab == "Overview":
     st.subheader("Market Overview")
     price_delta = f"{change_24h:+.2f}% · 24h" if change_24h is not None and np.isfinite(change_24h) else "—"
     mstr_delta = f"{mstr_change_24h:+.2f}% · 24h" if mstr_change_24h is not None and np.isfinite(mstr_change_24h) else "—"
@@ -2290,7 +2317,7 @@ with tabs[0]:
         col.metric(label, fmt(value, unit))
 
 # BOTTOM
-with tabs[1]:
+if selected_tab == "Market Bottom":
     st.subheader("Market Bottom Signals")
     st.caption("Focus: historically depressed valuation, holder losses and miner stress. A signal is context, not a confirmed bottom.")
     bottom_current_col, bottom_history_col = st.columns([1.15, 1])
@@ -2333,7 +2360,7 @@ with tabs[1]:
 
 
 # TOP
-with tabs[2]:
+if selected_tab == "Market Top":
     st.subheader("Market Top Signals")
     st.caption("Focus: elevated valuation, broad unrealized profits and overheated cycle momentum.")
     top_current_col, top_history_col, ath_col = st.columns(3)
@@ -2396,7 +2423,7 @@ with tabs[2]:
         st.plotly_chart(bandfig,use_container_width=True, key="btc_plotly_19")
 
 # RISK
-with tabs[3]:
+if selected_tab == "Risk Metric":
     st.subheader("BTC Risk Metric")
     st.caption(f"Transparent heuristic model using the same indicators and weights. Current regime: {risk_name} · {risk_action}. This is not the proprietary Into The Cryptoverse indicator.")
     st.metric("Current Risk Metric", f"{r_now:.3f}" if pd.notna(r_now) else "—", f"{risk_name} · {risk_action}")
@@ -2531,7 +2558,7 @@ with tabs[3]:
     st.warning("The score is not a calibrated probability, price target, or buy/sell recommendation. Correlated indicators may reinforce the same underlying signal.")
 
 # PRICE TREND RISK — port of Bitcoin-Risk-Metric-V2's price/SMA model
-with tabs[4]:
+if selected_tab == "Price Trend Risk":
     st.subheader("Price Trend Risk")
     st.caption("A separate price-trend model based on BTC's distance from its 374-day moving average. It does not replace the existing on-chain Risk Metric.")
     try:
@@ -2656,7 +2683,7 @@ def rsi_state(value: Any) -> tuple[str, str]:
 
 
 # TECHNICAL
-with tabs[8]:
+if selected_tab == "Technical":
     st.subheader("Technical & Cycle Indicators")
     tech_cols = st.columns(4)
     for col, label, key in [
@@ -2747,7 +2774,7 @@ with tabs[8]:
         st.caption("This regression is refitted to the selected history window. It is not a canonical or fixed Power Law model.")
 
 # NETWORK & HOLDERS
-with tabs[9]:
+if selected_tab == "Network & Holders":
     st.subheader("Network & Holder Behaviour")
     st.caption("Some network metrics are not included in the initial Explore21 mapping. They will be connected after confirming the current catalogue IDs.")
     n1, n2 = st.columns(2)
@@ -2840,7 +2867,7 @@ st.caption(f"Latest loaded date: {last_date.date()} · Refresh: {refresh_label} 
 
 
 # CYCLE COMPARISON — bottom
-with tabs[5]:
+if selected_tab == "Cycle Comparison Bottom":
     st.subheader("Cycle Comparison Bottom")
     st.caption("Historical cycle overlays and a bottom likelihood proxy aligned to the current composite score.")
     probability, sample_n, current_score = historical_bottom_probability(data, bottom)
@@ -2888,7 +2915,7 @@ with tabs[5]:
         st.info("Insufficient completed historical analogues to produce a bottom price range.")
     st.warning("The percentage follows the Bottom Composite (0–100); it is a cycle-condition indicator, not a calibrated statistical probability or confirmation of a bottom.")
 
-with tabs[6]:
+if selected_tab == "Cycle Comparison Top":
     st.subheader("Cycle Comparison Top")
     st.caption("Compares cycle tops and presents a likelihood proxy aligned with the current Top Composite.")
     probability_top, sample_top, current_top_score = historical_event_probability(data, cycle_top_score, "top")
@@ -2912,7 +2939,7 @@ with tabs[6]:
         st.info("Insufficient completed historical analogues to produce a future top price range.")
     st.warning("The percentage follows the Top Composite (0–100); it is a cycle-condition indicator, not a calibrated statistical probability or confirmation of a top.")
 
-with tabs[7]:
+if selected_tab == "Support & Resistance":
     st.subheader("Support & Resistance Map")
     st.caption("Confluence of price structure, volume, moving averages and on-chain cost-basis levels. The liquidation layer is an additional reference when the source is available.")
     liq_above, liq_below, liq_source = [], [], "Unavailable"
@@ -3029,7 +3056,7 @@ with tabs[7]:
     st.warning("These are weekly/monthly liquidity zones for scenario planning, not guaranteed resting orders or a complete exchange liquidation map. The free liquidation feed is partial (tracked DEX positions); use position sizing and independent risk limits.")
 
 # CYCLE FORECAST — profit taker and cycle outlook
-with tabs[10]:
+if selected_tab == "Cycle Forecast":
     st.subheader("Cycle Forecast · Profit Taker")
     st.caption(
         "Plan staged BTC sales as the Risk Metric rises. The calculator estimates historical price levels for each trigger, "
