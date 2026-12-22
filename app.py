@@ -121,17 +121,30 @@ st.markdown("""
 .stApp { background:#0b1220; color:#e5e7eb; font-family:'DM Sans',sans-serif; }
 [data-testid="stHeader"] { background:rgba(11,18,32,.92); }
 [data-testid="stSidebar"] { background:#111b2d; border-right:1px solid #26364d; }
-[data-testid="stSidebar"] [role="radiogroup"] { gap: .12rem; }
-[data-testid="stSidebar"] [role="radiogroup"] label {
-    padding: .38rem .55rem; border-radius: 7px; margin: 0;
-    color: #c7d2e2; border: 1px solid transparent;
+[data-testid="stSidebar"] [data-testid="stButton"] > button {
+    width:100%; min-height:2.35rem; border-radius:9px;
+    justify-content:flex-start; text-align:left; padding:.48rem .72rem;
+    border:1px solid #26364d; background:#142238; color:#c7d2e2;
+    font-weight:550; transition:background .15s ease,border-color .15s ease;
 }
-[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
-    background: rgba(88,166,255,.13); border-color: #314967;
-    color: #f0f5ff; font-weight: 650;
+[data-testid="stSidebar"] [data-testid="stButton"] > button:hover {
+    border-color:#607b9c; background:#1b2d46; color:#f8fafc;
 }
-[data-testid="stSidebar"] [role="radiogroup"] label:hover {
-    background: rgba(88,166,255,.08);
+[data-testid="stSidebar"] [data-testid="stButton"] > button[kind="primary"] {
+    background:#f59e0b; border-color:#f59e0b; color:#101827; font-weight:700;
+}
+[data-testid="stSidebar"] [data-testid="stExpander"] {
+    border:1px solid #26364d; border-radius:9px; background:#121e31;
+    margin:.24rem 0;
+}
+[data-testid="stSidebar"] [data-testid="stExpander"] summary {
+    color:#d5dfed; font-weight:650;
+}
+[data-testid="stSidebar"] [data-testid="stExpander"] details[open] {
+    border-color:#405a78;
+}
+[data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stVerticalBlock"] {
+    gap:.35rem;
 }
 [data-testid="stMetric"] { background:linear-gradient(145deg,#142238,#101b2c); border:1px solid #2a3b54; padding:13px 15px; border-radius:13px; }
 [data-testid="stMetricLabel"] { color:#aabbd0; font-size:.82rem; }
@@ -1796,6 +1809,162 @@ def record_and_read_score_history(bottom_score: Any, top_score: Any, risk_score:
     return result
 
 
+
+def profit_taker_historical_backtest(
+    price_data: pd.DataFrame,
+    risk_history: pd.Series,
+    ladder: list[tuple[float, float]],
+    reserve_pct: float = 10.0,
+    min_episode_days: int = 30,
+) -> pd.DataFrame:
+    """Replay take-profit triggers on completed historical Risk Metric cycles.
+
+    The normalized starting position is 1 BTC. Trigger execution uses the first
+    observed daily close at/above each trigger. Only completed 0.20-to-0.20
+    episodes are included; the current/open episode is excluded.
+    """
+    required = {"price"}
+    if not isinstance(price_data, pd.DataFrame) or not required.issubset(price_data.columns):
+        return pd.DataFrame()
+    if not isinstance(risk_history, pd.Series):
+        return pd.DataFrame()
+    try:
+        px = pd.to_numeric(price_data["price"], errors="coerce").rename("price")
+        rm = pd.to_numeric(risk_history, errors="coerce").rename("risk")
+        frame = pd.concat([px, rm], axis=1, join="inner").dropna().sort_index()
+        frame = frame[(frame["price"] > 0) & frame["risk"].between(0, 1)]
+        if len(frame) < max(400, min_episode_days * 2):
+            return pd.DataFrame()
+
+        above = (frame["risk"].shift(1) < 0.20) & (frame["risk"] >= 0.20)
+        below = (frame["risk"].shift(1) >= 0.20) & (frame["risk"] < 0.20)
+        starts, ends = list(frame.index[above]), list(frame.index[below])
+        rows = []
+        reserve = min(100.0, max(0.0, float(reserve_pct))) / 100.0
+
+        for start_date in starts:
+            end_date = next((d for d in ends if d > start_date), None)
+            if end_date is None:
+                continue
+            episode = frame.loc[start_date:end_date]
+            if len(episode) < min_episode_days:
+                continue
+
+            btc_left = 1.0
+            btc_reserve = reserve
+            proceeds = 0.0
+            btc_sold = 0.0
+            executed = 0
+            for trigger, allocation in ladder:
+                crossings = episode[
+                    (episode["risk"].shift(1) < float(trigger))
+                    & (episode["risk"] >= float(trigger))
+                ]
+                if crossings.empty:
+                    continue
+                execution_price = float(crossings["price"].iloc[0])
+                quantity = (1.0 - reserve) * float(allocation) / 100.0
+                quantity = min(quantity, max(0.0, btc_left - btc_reserve))
+                if quantity <= 0:
+                    continue
+                proceeds += quantity * execution_price
+                btc_left -= quantity
+                btc_sold += quantity
+                executed += 1
+
+            end_price = float(episode["price"].iloc[-1])
+            strategy_value = proceeds + btc_left * end_price
+            hold_value = end_price
+            rows.append({
+                "Episode start": pd.Timestamp(start_date).strftime("%Y-%m-%d"),
+                "Episode end": pd.Timestamp(end_date).strftime("%Y-%m-%d"),
+                "Risk peak": float(episode["risk"].max()),
+                "Tranches executed": int(executed),
+                "BTC sold (per 1 BTC)": float(btc_sold),
+                "BTC remaining": float(btc_left),
+                "Strategy value at end": float(strategy_value),
+                "Buy & hold value": float(hold_value),
+                "Difference vs hold": float(strategy_value - hold_value),
+                "Relative result vs hold": float((strategy_value / hold_value - 1.0) * 100.0) if hold_value > 0 else np.nan,
+            })
+        return pd.DataFrame(rows)
+    except Exception:
+        # Keep a historical analysis issue from breaking the main Cycle Forecast tab.
+        return pd.DataFrame()
+
+
+def bull_base_bear_scenarios(
+    price_data: pd.DataFrame,
+    risk_history: pd.Series,
+    current_risk: float,
+    horizon_days: int = 180,
+    min_samples: int = 12,
+) -> dict[str, Any]:
+    """Empirical forward-return quantiles conditional on historical risk proximity."""
+    unavailable = {"available": False, "reason": "Insufficient aligned BTC price and Risk Metric history."}
+    if not isinstance(price_data, pd.DataFrame) or "price" not in price_data.columns:
+        return unavailable
+    if not isinstance(risk_history, pd.Series) or not np.isfinite(current_risk):
+        return unavailable
+    try:
+        px = pd.to_numeric(price_data["price"], errors="coerce").rename("price")
+        rm = pd.to_numeric(risk_history, errors="coerce").rename("risk")
+        frame = pd.concat([px, rm], axis=1, join="inner").dropna().sort_index()
+        frame = frame[(frame["price"] > 0) & frame["risk"].between(0, 1)]
+        if len(frame) < horizon_days + 180:
+            return unavailable
+
+        # Select the last observation of each calendar month without relying on
+        # pandas-version-specific month-end frequency aliases.
+        monthly = frame.groupby([frame.index.year, frame.index.month], sort=True).tail(1)
+        observations = []
+        for signal_date, observation in monthly.iterrows():
+            end_date = signal_date + pd.Timedelta(days=int(horizon_days))
+            future = frame.loc[(frame.index > signal_date) & (frame.index <= end_date)]
+            if future.empty or (future.index[-1] - signal_date).days < horizon_days * 0.90:
+                continue
+            observations.append({
+                "date": signal_date,
+                "risk": float(observation["risk"]),
+                "price": float(observation["price"]),
+                "return_pct": (float(future["price"].iloc[-1]) / float(observation["price"]) - 1.0) * 100.0,
+            })
+        if not observations:
+            return {"available": False, "reason": "No completed forward windows are available."}
+
+        history = pd.DataFrame(observations)
+        chosen = None
+        tolerance_used = None
+        for tolerance in (0.05, 0.10, 0.15, 0.20):
+            sample = history[(history["risk"] - float(current_risk)).abs() <= tolerance]
+            if len(sample) >= int(min_samples):
+                chosen, tolerance_used = sample, tolerance
+                break
+        if chosen is None:
+            available_n = int(((history["risk"] - float(current_risk)).abs() <= 0.20).sum())
+            return {
+                "available": False,
+                "reason": f"Only {available_n} comparable observations within ±0.20; at least {min_samples} are required.",
+            }
+
+        returns = chosen["return_pct"].to_numpy(dtype=float)
+        q20, q50, q80 = np.quantile(returns, [0.20, 0.50, 0.80])
+        return {
+            "available": True,
+            "n": int(len(returns)),
+            "tolerance": float(tolerance_used),
+            "bear_return": float(q20),
+            "base_return": float(q50),
+            "bull_return": float(q80),
+            "prob_loss_25": float((returns <= -25.0).mean() * 100.0),
+            "prob_gain_30": float((returns >= 30.0).mean() * 100.0),
+            "sample_start": pd.Timestamp(chosen["date"].min()).strftime("%Y-%m-%d"),
+            "sample_end": pd.Timestamp(chosen["date"].max()).strftime("%Y-%m-%d"),
+            "horizon_days": int(horizon_days),
+        }
+    except Exception as exc:
+        return {"available": False, "reason": f"Historical scenario calculation unavailable: {exc}"}
+
 def historical_risk_price_reference(
     price_data: pd.DataFrame,
     risk_history: pd.Series,
@@ -2063,44 +2232,77 @@ def fetch_next_halving_info() -> dict[str, Any]:
     return result
 
 
-# Sidebar navigation and controls
+# Sidebar navigation and controls — grouped menu inspired by the compact reference layout.
 tab_names = ["Overview", "Market Bottom", "Market Top", "Risk Metric", "Price Trend Risk",
              "Cycle Comparison Bottom", "Cycle Comparison Top", "Support & Resistance",
              "Technical", "Network & Holders", "Cycle Forecast"]
+
+if "dashboard_section" not in st.session_state:
+    st.session_state["dashboard_section"] = "Overview"
+
+def _choose_dashboard_section(name: str) -> None:
+    st.session_state["dashboard_section"] = name
+
 st.sidebar.markdown("## ₿ BITCOIN ON-CHAIN")
 st.sidebar.caption("Bitcoin on-chain & market-cycle analytics")
-st.sidebar.markdown("### Dashboard")
-selected_tab = st.sidebar.radio(
-    "Dashboard sections",
-    tab_names,
-    index=0,
-    key="dashboard_section",
-    label_visibility="collapsed",
+
+st.sidebar.button(
+    "Overview",
+    key="nav_overview",
+    type="primary" if st.session_state["dashboard_section"] == "Overview" else "secondary",
+    use_container_width=True,
+    on_click=_choose_dashboard_section,
+    args=("Overview",),
 )
-st.sidebar.markdown("---")
-st.sidebar.markdown("### Settings")
-("## ₿ BITCOIN ON-CHAIN")
-st.sidebar.caption("Bitcoin on-chain & market-cycle analytics")
-range_label = st.sidebar.selectbox("Historical range", ["2 years", "4 years", "8 years", "All available"], index=3)
-days = {"2 years": 730, "4 years": 1460, "8 years": 2920, "All available": 6000}
-start_date = (date.today() - timedelta(days=days[range_label])).isoformat()
-refresh_label = st.sidebar.selectbox("Automatic refresh", ["Off", "Every 15 minutes", "Every 30 minutes"], index=1)
-refresh_ms = {"Off": 0, "Every 15 minutes": 15*60*1000, "Every 30 minutes": 30*60*1000}[refresh_label]
-if refresh_ms:
-    st_autorefresh(interval=refresh_ms, key="btc_dashboard_autorefresh")
-if st.sidebar.button("↻ Refresh data", use_container_width=True):
-    st.cache_data.clear()
-    st.rerun()
-st.sidebar.markdown("---")
-st.sidebar.caption("Cache: market / Explore21 5 min · Fear & Greed 6h · scores 15 min · forecast 30 min. Long chart series are visually downsampled; calculations remain daily.")
-st.sidebar.caption("All model scores are heuristic historical percentiles, not probabilities.")
-st.sidebar.markdown("---")
-st.sidebar.markdown("**Data source**")
-st.sidebar.caption("Explore21 public API · BTC spot: Yahoo Finance · LTH Realized Price: Explore21/BGeometrics when available · Global rank: CompaniesMarketCap · Auto refresh: 15/30 min")
+
+nav_groups = [
+    ("Bottom", [("Market Bottom", "Market Bottom")]),
+    ("Top", [("Market Top", "Market Top")]),
+    ("Risk", [
+        ("Risk Metric", "Risk Metric"),
+        ("Price Trend Risk", "Price Trend Risk"),
+        ("Cycle Comparison Bottom", "Cycle Comparison Bottom"),
+        ("Cycle Comparison Top", "Cycle Comparison Top"),
+    ]),
+    ("Technical", [
+        ("Support & Resistance", "Support & Resistance"),
+        ("Technical Indicators", "Technical"),
+    ]),
+    ("Network", [("Network & Holders", "Network & Holders")]),
+    ("Forecast", [("Cycle Forecast", "Cycle Forecast")]),
+]
+for group_label, items in nav_groups:
+    group_selected = any(st.session_state["dashboard_section"] == target for _, target in items)
+    with st.sidebar.expander(f"{group_label}  {'•' if group_selected else '⌄'}", expanded=group_selected):
+        for label, target in items:
+            st.button(
+                label,
+                key=f"nav_{re.sub(r'[^a-z0-9]+','_',target.lower()).strip('_')}",
+                type="primary" if st.session_state["dashboard_section"] == target else "secondary",
+                use_container_width=True,
+                on_click=_choose_dashboard_section,
+                args=(target,),
+            )
+
+selected_tab = st.session_state["dashboard_section"]
+
+with st.sidebar.expander("⚙ Settings", expanded=False):
+    range_label = st.selectbox("Historical range", ["2 years", "4 years", "8 years", "All available"], index=3)
+    days = {"2 years": 730, "4 years": 1460, "8 years": 2920, "All available": 6000}
+    start_date = (date.today() - timedelta(days=days[range_label])).isoformat()
+    refresh_label = st.selectbox("Automatic refresh", ["Off", "Every 15 minutes", "Every 30 minutes"], index=1)
+    refresh_ms = {"Off": 0, "Every 15 minutes": 15*60*1000, "Every 30 minutes": 30*60*1000}[refresh_label]
+    if refresh_ms:
+        st_autorefresh(interval=refresh_ms, key="btc_dashboard_autorefresh")
+    if st.button("↻ Refresh data", use_container_width=True, key="sidebar_refresh_data"):
+        st.cache_data.clear()
+        st.rerun()
+    st.caption("Cache: market / Explore21 5 min · Fear & Greed 6h · scores 15 min · forecast 30 min. Long chart series are visually downsampled; calculations remain daily.")
+    st.caption("All model scores are heuristic historical percentiles, not probabilities.")
+    st.markdown("**Data source**")
+    st.caption("Explore21 public API · BTC spot: Yahoo Finance · LTH Realized Price: Explore21/BGeometrics when available · Global rank: CompaniesMarketCap · Auto refresh: 15/30 min")
 
 st.title("₿ Bitcoin On-Chain Crystal Ball")
-st.markdown('<div class="small-muted">Overview · Bottom signals · Top signals · Risk model · Technical cycle · Network</div>',
-            unsafe_allow_html=True)
 
 with st.spinner("Fetching Bitcoin history from Explore21…"):
     data, metadata, errors = load_market_data(start_date)
@@ -2861,7 +3063,6 @@ if selected_tab == "Network & Holders":
     if lth_meta.get("metric_id"):
         st.caption(f"LTH source: {lth_meta['metric_id']} · {lth_meta.get('chart_url', '')}")
 
-st.caption(f"Latest loaded date: {last_date.date()} · Refresh: {refresh_label} · {live_source} · {ATTRIBUTION}")
 
 
 
@@ -3062,6 +3263,7 @@ if selected_tab == "Cycle Forecast":
         "Plan staged BTC sales as the Risk Metric rises. The calculator estimates historical price levels for each trigger, "
         "keeps your never-sell BTC reserve separate, and models proceeds, debt repayment and profit/loss against your average cost."
     )
+
     st.markdown("#### Risk Metric · Staged BTC take-profit planner")
 
     st.markdown("""
