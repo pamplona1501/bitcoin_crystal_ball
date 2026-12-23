@@ -1,7 +1,8 @@
-streamlit>=1.56
 pandas>=2.1
 numpy>=1.26
 plotly>=5.22
 requests>=2.31
 yfinance>=0.2.40
-streamlit-autorefresh>=1.0.1
+fastapi>=0.168
+pydantic>=2.7
+uvicorn[standard]>=0.30

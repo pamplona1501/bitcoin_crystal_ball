@@ -1,38 +1,31 @@
-# ₿ Bitcoin On-Chain Crystal Ball — v1.2.0
+# ₿ Bitcoin On-Chain Crystal Ball — Web Edition
 
-Incremental upgrade to v0.6.0. Existing dashboard tabs, indicators, Bottom/Top scoring logic, and data connectors are preserved.
+Local-first Bitcoin market research dashboard. The web edition uses FastAPI, React, TypeScript, Vite and Plotly. Existing Python data adapters and score formulas power the API; the old Streamlit `app.py` is retained as a migration reference.
 
-## v1.2.0 changes
+## Start the app on Windows
 
-- Risk tab heading simplified to **BTC Risk Metric**.
-- Risk tab explanatory copy and new/updated labels are in English.
-- Risk history chart is displayed above the LTH Realized Price chart.
-- Risk history chart starts at **January 1, 2014**, avoiding the empty pre-history period.
-- Price sensitivity table no longer presents the numerical search-grid edge as a Bitcoin price target. When the model does not cross the lower or upper edge of a region, it reports an open-ended range such as **Below $X** or **Above $X**.
-- Added weekly **Slow Stochastic (14, 3, 3)** to the Technical tab, calculated from weekly OHLC data.
-- Combined Weekly RSI (14), Slow Stochastic %K and %D in one chart.
-- Crossover markers are deliberately restricted to extreme zones: bullish %K/%D crosses when both lines are at or below 20; bearish crosses when both are at or above 80.
+Run `run_windows.bat`. On first launch it checks for Node.js/npm, installs Node.js LTS with WinGet if needed, creates `.venv`, installs dependencies, starts the API and frontend, and opens the local dashboard.
 
-## Methodology notes
+You can also run `setup_web_windows.bat` once, then start the API and frontend in separate terminals:
 
-The Risk Metric remains the same weighted heuristic, expressed on a 0–1 scale. The price table is a sensitivity analysis, not a forecast. Price-linked indicators are repriced while inputs that cannot be recalculated without complete UTXO-level data are held constant. Unobserved price boundaries are left open rather than filled with artificial values.
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn bitcoin_onchain_api.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
+```
 
-Slow Stochastic uses a 14-week high/low range, 3-week smoothing for %K, and 3-week smoothing for %D. Signals are visual markers for oscillator crossovers in extreme zones, not standalone trade instructions. Weekly RSI and Stochastic values update with weekly data.
+```powershell
+Set-Location .\frontend
+npm run dev
+```
 
-## Run locally
+Open `http://127.0.0.1:5173`. Dark mode is the default; the theme toggle remembers your choice in browser storage. The SQLite score-history file remains beside the project and is preserved.
 
-### Windows
-Run `run_windows.bat`.
+## Sections and methods
 
-### macOS / Linux
-Run `run_mac_linux.sh` (you may need `chmod +x run_mac_linux.sh`).
+The app includes Overview, Market Bottom, Bottom Cycle Comparison, Market Top, Top Cycle Comparison, Risk Metric, Price Trend Risk, Technical, Support & Resistance, Network & Holders, Cycle Forecast, and Exit Strategy. Shared histories and cycle calculations are served by FastAPI; planner controls are local to the browser. Forecast and composite values are historical heuristics, not calibrated probabilities or investment advice.
 
-Keep `bitcoin_onchain_score_history.sqlite3` beside `app.py` to preserve local score history.
+## Data notes
 
-## Validation
-
-`app.py` passed Python compilation. Static validation found 20 Plotly chart calls with unique keys. The price-sensitivity function was exercised with synthetic data to verify open-ended price bands. External APIs and a full live Streamlit session were not tested in this environment.
-
+Market metrics depend on upstream public APIs and can be missing or delayed. Keep `bitcoin_onchain_score_history.sqlite3` beside the project to preserve previously recorded scores. Browser planner inputs are not sent to a server or saved to the database.
 
 ## v1.2.0
 - Rebased on the v0.6.1 application layout and native horizontal Streamlit tabs.
