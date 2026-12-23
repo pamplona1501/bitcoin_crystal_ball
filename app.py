@@ -2240,7 +2240,7 @@ MENU = {
     "Risk": ["Risk Metric", "Price Trend Risk"],
     "Technical": ["Technical", "Support & Resistance"],
     "Network": ["Network & Holders"],
-    "Forecast": ["Cycle Forecast"],
+    "Forecast": ["Cycle Forecast", "Exit Strategy"],
 }
 
 
@@ -3253,6 +3253,56 @@ if active_section == "Cycle Forecast":
     </style>
     """, unsafe_allow_html=True)
 
+    tp_strategy_options = ["Linear (equal)", "Squared (increasing)", "Weighted (current)", "Lump sum"]
+    if "tp_strategy" not in st.session_state:
+        st.session_state["tp_strategy"] = "Weighted (current)"
+    st.markdown("**Sale distribution strategy**")
+    strategy_buttons = st.columns(4)
+    for strategy_col, strategy_name in zip(strategy_buttons, tp_strategy_options):
+        if strategy_col.button(
+            strategy_name,
+            key=f"tp_strategy_button_{strategy_name}",
+            type="primary" if st.session_state["tp_strategy"] == strategy_name else "secondary",
+            use_container_width=True,
+            help={
+                "Linear (equal)": "Split sellable BTC equally across all six triggers.",
+                "Squared (increasing)": "Allocate progressively larger shares using weights 1² through 6².",
+                "Weighted (current)": "Use the existing 5/15/20/25/20/15 split.",
+                "Lump sum": "Assign all sellable BTC to one selected trigger.",
+            }[strategy_name],
+        ):
+            st.session_state["tp_strategy"] = strategy_name
+    tp_strategy = st.session_state["tp_strategy"]
+    tp_thresholds = [0.50, 0.60, 0.70, 0.80, 0.90, 1.00]
+    tp_lump_trigger = 0.80
+    if tp_strategy == "Lump sum":
+        tp_lump_trigger = st.select_slider(
+            "Lump sum Risk Metric trigger",
+            options=[0.70, 0.75, 0.80, 0.85, 0.90, 1.00],
+            value=0.80,
+            format_func=lambda value: f"{value:.2f}",
+            key="tp_lump_trigger",
+            help="Risk Metric level where the entire sellable allocation is scheduled.",
+        )
+
+    def tp_strategy_allocations(strategy, thresholds, lump_trigger):
+        if strategy == "Linear (equal)":
+            return [100.0 / len(thresholds)] * len(thresholds)
+        if strategy == "Squared (increasing)":
+            weights = [(index + 1) ** 2 for index in range(len(thresholds))]
+            return [weight / sum(weights) * 100.0 for weight in weights]
+        if strategy == "Lump sum":
+            return [100.0 if threshold == lump_trigger else 0.0 for threshold in thresholds]
+        return [5.0, 15.0, 20.0, 25.0, 20.0, 15.0]
+
+    tp_allocations = tp_strategy_allocations(tp_strategy, tp_thresholds, tp_lump_trigger)
+    tp_strategy_distribution = pd.DataFrame([{
+        "Strategy": tp_strategy,
+        **{f"Risk {threshold:.2f}": f"{allocation:.1f}%" for threshold, allocation in zip(tp_thresholds, tp_allocations)},
+    }])
+    st.dataframe(tp_strategy_distribution, use_container_width=True, hide_index=True)
+    st.caption("Percent of BTC available for sale assigned to each Risk Metric trigger. Allocations sum to 100%.")
+
     with st.form("btc_take_profit_pilot_form"):
         tp1, tp2 = st.columns(2)
         with tp1:
@@ -3261,12 +3311,16 @@ if active_section == "Cycle Forecast":
                 help="Total BTC currently held before any sales in this plan.",
             )
             tp_avg_price = st.number_input(
-                "BTC Average Price (USD)", min_value=0.0, value=0.0, step=100.0, format="%.2f",
+                "BTC Average Price (USD)", min_value=0.0, value=58000.0, step=100.0, format="%.2f",
                 help="Your average acquisition price per BTC. Enter 0 only if you do not want P&L estimates.",
+            )
+            tp_projected_peak_price = st.number_input(
+                "Projected peak price (USD)", min_value=0.0, value=200000.0, step=1000.0, format="%.2f",
+                help="Required for calculation: this is the BTC price at Risk Metric 1.00 and the ceiling for earlier modeled trigger prices.",
             )
         with tp2:
             tp_borrowed_cash = st.number_input(
-                "Borrowed Cash (USD)", min_value=0.0, value=0.0, step=100.0, format="%.2f",
+                "Borrowed Cash (USD)", min_value=0.0, value=10000.0, step=100.0, format="%.2f",
                 help="Outstanding DeFi loan principal used to acquire additional BTC. Enter 0 if none.",
             )
             tp_hold_pct = st.number_input(
@@ -3274,7 +3328,7 @@ if active_section == "Cycle Forecast":
                 value=10.0, step=1.0, format="%.1f",
                 help="This share of your original BTC quantity is permanently excluded from the take-profit ladder.",
             )
-        tp_submit = st.form_submit_button("Calculate Take Profit Strategy", type="primary")
+        tp_submit = st.form_submit_button("Calculate KPI boxes", type="primary")
 
     if tp_submit:
         if tp_btc_qty <= 0:
@@ -3283,37 +3337,33 @@ if active_section == "Cycle Forecast":
             st.error("The current Risk Metric is unavailable; the take-profit ladder cannot be calculated.")
         elif not np.isfinite(display_price) or display_price <= 0:
             st.error("Current BTC spot price is unavailable.")
+        elif tp_projected_peak_price <= 0:
+            st.error("Enter a Projected peak price greater than zero to calculate the 1.00 Risk Metric trigger.")
+        elif tp_projected_peak_price < display_price:
+            st.error("Projected peak price must be at least as high as the current BTC spot price.")
         else:
             tp_hold_btc = tp_btc_qty * tp_hold_pct / 100.0
             tp_sellable_btc = max(0.0, tp_btc_qty - tp_hold_btc)
             tp_spot = float(display_price)
             tp_risk = float(r_now)
+            # Use a one-year simple-interest estimate for the entered loan balance.
+            tp_debt_with_interest = tp_borrowed_cash * 1.06
 
-            # The percentages sum to 100% of the sellable allocation.
-            # Tranches start small and become larger as cycle risk increases.
-            tp_ladder = [
-                (0.50, 5.0),
-                (0.60, 15.0),
-                (0.70, 20.0),
-                (0.80, 25.0),
-                (0.90, 20.0),
-                (0.95, 15.0),
-            ]
-            # Estimate BTC prices with the shared historical-cycle method also
-            # displayed in the Risk Metric tab. This keeps both tabs aligned.
-            trigger_levels = [threshold for threshold, _ in tp_ladder]
-            trigger_prices_df = historical_risk_price_reference(
-                data, risk, trigger_levels,
-                lookback_days=365,
-                min_episodes=2,
-            )
-            trigger_price_map = {}
-            if not trigger_prices_df.empty:
-                trigger_price_map = {
-                    round(float(row["Risk Metric trigger"]), 4): row["Estimated BTC price"]
-                    for _, row in trigger_prices_df.iterrows()
+            tp_ladder = list(zip(tp_thresholds, tp_allocations))
+            try:
+                trend_source = fetch_yahoo_ohlcv("2010-01-01")
+                _, trend_price_levels = calculate_price_trend_risk(trend_source, display_price)
+            except Exception as exc:
+                trend_price_levels = pd.DataFrame(columns=["Risk Level", "Model-implied BTC Price"])
+                st.error(f"Could not load Price Trend Risk model prices: {exc}")
+            trend_price_map = {}
+            if not trend_price_levels.empty:
+                trend_price_map = {
+                    round(float(row["Risk Level"]), 2): float(row["Model-implied BTC Price"])
+                    for _, row in trend_price_levels.iterrows()
                 }
-
+            else:
+                st.error("Price Trend Risk model prices are unavailable; trigger prices will show N/E.")
             tp_rows = []
             cumulative_btc = 0.0
             cumulative_gross = 0.0
@@ -3321,15 +3371,12 @@ if active_section == "Cycle Forecast":
             for threshold, allocation_pct in tp_ladder:
                 tranche_btc = tp_sellable_btc * allocation_pct / 100.0
                 cumulative_btc += tranche_btc
-                estimated_price = trigger_price_map.get(round(threshold, 4))
-                ref_row = (
-                    trigger_prices_df.loc[trigger_prices_df["Risk Metric trigger"].round(4) == round(threshold, 4)].iloc[0]
-                    if not trigger_prices_df.empty and (trigger_prices_df["Risk Metric trigger"].round(4) == round(threshold, 4)).any()
-                    else None
+                model_price = tp_projected_peak_price if threshold == 1.00 else trend_price_map.get(round(threshold, 2))
+                price_ok = model_price is not None and np.isfinite(model_price) and model_price > 0
+                estimated_price = (
+                    min(float(model_price), tp_projected_peak_price)
+                    if price_ok else np.nan
                 )
-                historical_range = str(ref_row["Historical range"]) if ref_row is not None else "N/E"
-                historical_episodes = int(ref_row["Episodes"]) if ref_row is not None else 0
-                price_ok = estimated_price is not None and np.isfinite(estimated_price) and estimated_price > 0
                 tranche_proceeds = tranche_btc * float(estimated_price) if price_ok else np.nan
                 if price_ok:
                     cumulative_gross += tranche_proceeds
@@ -3338,12 +3385,12 @@ if active_section == "Cycle Forecast":
                 tranche_cost_basis = tranche_btc * tp_avg_price if tp_avg_price > 0 else np.nan
                 if tp_avg_price > 0:
                     cumulative_cost_basis += tranche_cost_basis
-                debt_repaid = min(tp_borrowed_cash, cumulative_gross) if np.isfinite(cumulative_gross) else np.nan
-                debt_remaining = max(0.0, tp_borrowed_cash - debt_repaid) if np.isfinite(debt_repaid) else np.nan
+                debt_repaid = min(tp_debt_with_interest, cumulative_gross) if np.isfinite(cumulative_gross) else np.nan
+                debt_remaining = max(0.0, tp_debt_with_interest - debt_repaid) if np.isfinite(debt_repaid) else np.nan
                 net_after_debt = cumulative_gross - debt_repaid if np.isfinite(debt_repaid) else np.nan
                 realized_pnl = cumulative_gross - cumulative_cost_basis if tp_avg_price > 0 and np.isfinite(cumulative_gross) else np.nan
                 surplus_after_debt_and_basis = (
-                    cumulative_gross - tp_borrowed_cash - cumulative_cost_basis
+                    cumulative_gross - tp_debt_with_interest - cumulative_cost_basis
                     if tp_avg_price > 0 and np.isfinite(cumulative_gross) else np.nan
                 )
                 is_active = tp_risk >= threshold
@@ -3377,15 +3424,15 @@ if active_section == "Cycle Forecast":
             latest_active = active_rows[-1] if active_rows else None
             current_target_btc = float(latest_active["Cumulative BTC sold"]) if latest_active else 0.0
             current_target_proceeds = float(latest_active["Cumulative gross proceeds"]) if latest_active and np.isfinite(latest_active["Cumulative gross proceeds"]) else 0.0
-            current_debt_repaid = min(tp_borrowed_cash, current_target_proceeds)
-            current_debt_remaining = max(0.0, tp_borrowed_cash - current_debt_repaid)
+            current_debt_repaid = min(tp_debt_with_interest, current_target_proceeds)
+            current_debt_remaining = max(0.0, tp_debt_with_interest - current_debt_repaid)
             current_net_cash = max(0.0, current_target_proceeds - current_debt_repaid)
             current_realized_pnl = (
                 current_target_proceeds - current_target_btc * tp_avg_price
                 if tp_avg_price > 0 and latest_active is not None else None
             )
             current_surplus_after_debt_and_basis = (
-                current_target_proceeds - tp_borrowed_cash - current_target_btc * tp_avg_price
+                current_target_proceeds - tp_debt_with_interest - current_target_btc * tp_avg_price
                 if tp_avg_price > 0 and latest_active is not None else None
             )
             next_trigger = next((threshold for threshold in tp_ladder if tp_risk < threshold[0]), None)
@@ -3421,50 +3468,46 @@ if active_section == "Cycle Forecast":
                     f"The first trigger is {tp_ladder[0][0]:.2f}; current plan suggests no sale yet."
                 )
 
-            # Forward projection through Risk Metric 0.80, including the 0.50,
-            # 0.60, 0.70 and 0.80 tranches.
-            target_080_rows = [
-                row for row in tp_rows
-                if float(row["Risk Metric trigger"]) <= 0.80
-            ]
-            target_080_btc = float(target_080_rows[-1]["Cumulative BTC sold"]) if target_080_rows else 0.0
-            target_080_gross = (
-                float(target_080_rows[-1]["Cumulative gross proceeds"])
-                if target_080_rows and np.isfinite(target_080_rows[-1]["Cumulative gross proceeds"]) else None
+            # Full-ladder projection includes every scheduled sale through 0.95.
+            target_all_rows = tp_rows
+            target_all_btc = float(target_all_rows[-1]["Cumulative BTC sold"]) if target_all_rows else 0.0
+            target_all_gross = (
+                float(target_all_rows[-1]["Cumulative gross proceeds"])
+                if target_all_rows and np.isfinite(target_all_rows[-1]["Cumulative gross proceeds"]) else None
             )
-            target_080_debt_repaid = min(tp_borrowed_cash, target_080_gross) if target_080_gross is not None else None
-            target_080_debt_remaining = max(0.0, tp_borrowed_cash-target_080_debt_repaid) if target_080_debt_repaid is not None else None
-            target_080_cost = target_080_btc * tp_avg_price if tp_avg_price > 0 else None
-            target_080_profit = (
-                target_080_gross - tp_borrowed_cash - target_080_cost
-                if target_080_gross is not None and target_080_cost is not None else None
-            )
-            target_080_profit_pct = (
-                ((target_080_gross - target_080_cost) / target_080_cost) * 100.0
-                if target_080_gross is not None and target_080_cost is not None and target_080_cost > 0
+            target_all_debt_repaid = min(tp_debt_with_interest, target_all_gross) if target_all_gross is not None else None
+            target_all_cost = target_all_btc * tp_avg_price if tp_avg_price > 0 else None
+            target_all_profit_pct = (
+                ((target_all_gross - target_all_cost) / target_all_cost) * 100.0
+                if target_all_gross is not None and target_all_cost is not None and target_all_cost > 0
                 else None
             )
-            target_080_cash_after_debt = (
-                target_080_gross-target_080_debt_repaid
-                if target_080_gross is not None and target_080_debt_repaid is not None else None
+            target_all_cash_after_debt = (
+                target_all_gross-target_all_debt_repaid
+                if target_all_gross is not None and target_all_debt_repaid is not None else None
             )
-
-            st.markdown("##### Projection if Risk Metric reaches 0.80")
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("Cumulative BTC sold by 0.80", f"{target_080_btc:.6f} BTC")
-            k2.metric("Estimated profit proceeds by 0.80", f"${target_080_gross:,.2f}" if target_080_gross is not None else "N/E")
-            k3.metric("Total profit % by 0.80", f"{target_080_profit_pct:+.2f}%" if target_080_profit_pct is not None else "N/E",
-                      help="Cumulative modeled sale profit through the 0.80 tranche divided by the acquisition cost of BTC sold. Excludes loan principal; debt is shown separately as a cash-flow liability.")
-            k4.metric("Net profit after full debt + cost", f"${target_080_profit:,.2f}" if target_080_profit is not None else "N/E",
-                      help="Cumulative modeled proceeds through the 0.80 tranche, minus the full entered loan principal and the average acquisition cost of BTC sold. Requires BTC Average Price greater than zero.")
-
-            d1, d2 = st.columns(2)
-            d1.metric("Sellable BTC remaining at 0.80", f"{max(0.0,tp_sellable_btc-target_080_btc):.6f} BTC")
-            d2.metric("Cash after debt repayment", f"${target_080_cash_after_debt:,.2f}" if target_080_cash_after_debt is not None else "N/E")
+            total_cost_basis = tp_btc_qty * tp_avg_price if tp_avg_price > 0 else None
+            st.markdown("##### Projection after all scheduled sales")
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Total BTC available for sale", f"{target_all_btc:.6f} BTC")
+            k2.metric("Total sale proceeds · full strategy", f"${target_all_gross:,.2f}" if target_all_gross is not None else "N/E",
+                      help="Sum of the BTC sold at each trigger multiplied by that trigger's modeled BTC price, across the full selected strategy.")
+            k3.metric("Total profit % · full strategy", f"{target_all_profit_pct:+.2f}%" if target_all_profit_pct is not None else "N/E",
+                      help="Cumulative modeled sale profit across all scheduled sales divided by the acquisition cost of BTC sold. Excludes loan principal; debt is shown separately as a cash-flow liability.")
             st.caption(
-                "These are forward scenario values through Risk Metric 0.80, including sales scheduled at 0.50, 0.60, 0.70 and 0.80 (65% of sellable BTC cumulatively). "
-                "The next scheduled sale is at 0.90. Prices are anchored to historical BTC/Risk Metric episodes and the current 365-day low."
+                "Sale proceeds add each tranche's BTC quantity × its own trigger price. "
+                f"The selected strategy schedules all {target_all_btc:.6f} BTC available for sale across its trigger levels. "
+                + (f"Modeled sale prices are capped at ${tp_projected_peak_price:,.2f}." if tp_projected_peak_price > 0 else "Modeled sale prices have no user-set ceiling.")
             )
+
+            with st.expander("More projection details"):
+                d1, d2, d3 = st.columns(3)
+                d1.metric("Cash after debt repayment", f"${target_all_cash_after_debt:,.2f}" if target_all_cash_after_debt is not None else "N/E",
+                          help="Full-strategy sale proceeds minus debt repaid, including one year of 6% simple interest. Cash is floored at zero if proceeds do not cover the debt.")
+                d2.metric("Cost basis · total BTC held", f"${total_cost_basis:,.2f}" if total_cost_basis is not None else "Enter average price",
+                          help="Total BTC quantity multiplied by BTC Average Price. Includes reserved BTC and BTC available for sale.")
+                d3.metric("Total debt · after one year at 6%", f"${tp_debt_with_interest:,.2f}",
+                          help="Entered borrowed cash plus one year of 6% simple interest. Actual accrued interest depends on loan duration and compounding.")
 
             tp_table = pd.DataFrame(tp_rows)
             tp_table = tp_table.drop(
@@ -3489,11 +3532,10 @@ if active_section == "Cycle Forecast":
                 tp_table["BTC sell quantity"] = tp_table["BTC sell quantity"].map(lambda x: f"{x:.6f}")
             st.dataframe(tp_table, use_container_width=True, hide_index=True)
             st.caption(
-                "Price estimates use historical upward crossings of each Risk Metric level. For each past crossing, "
-                "the BTC price is measured against the trailing 365-day low; the median historical multiple and "
-                "25th–75th percentile range are applied to the current trailing 365-day low. At least two "
-                "independent historical episodes are required; otherwise the price is shown as N/E. These are "
-                "historical analog scenarios, not guaranteed future prices. "
+                "Take-profit triggers use the dashboard Risk Metric. BTC prices at 0.50–0.90 use the corresponding "
+                "Model-implied BTC Prices from the Price Trend Risk model, capped at the Projected peak price. "
+                "Risk Metric and Price Trend Risk are separate scores; matching numeric levels are used here as the price reference. "
+                "The 1.00 trigger uses the Projected peak price. "
                  "All BTC sale quantities are calculated only from the sellable allocation; "
                 "the never-sell reserve is excluded. 'Profit vs average price' is the tranche's modeled dollar gain/loss, "
                 "and '% Profit vs average price' is that gain/loss divided by its acquisition cost. "
@@ -3611,3 +3653,110 @@ with st.expander("About the data", expanded=False):
     st.caption("Explore21 public API · BTC spot: Yahoo Finance · LTH Realized Price: Explore21/BGeometrics when available · Global rank: CompaniesMarketCap · Auto refresh: 15/30 min")
     st.caption("Cache: market / Explore21 5 min · Fear & Greed 6h · scores 15 min · forecast 30 min. Long chart series are visually downsampled; calculations remain daily.")
     st.caption("All model scores are heuristic historical percentiles, not probabilities.")
+
+# EXIT STRATEGY — risk-band sale allocation planner
+if active_section == "Exit Strategy":
+    st.subheader("Exit Strategy")
+    st.caption(
+        "Enter the amount of coins you want to sell and the projected peak price you expect. "
+        "Experiment with different exit strategies according to when each risk band is reached. "
+        "Values are approximate and are stored locally in this browser session."
+    )
+
+    # These ratios reproduce the reference table at a $50,000 projected peak.
+    exit_band_ratios = [
+        (0.4, 0.5, 12771.34 / 50000, 14737.73 / 50000, 16914.55 / 50000),
+        (0.5, 0.6, 16914.55 / 50000, 19300.78 / 50000, 21894.38 / 50000),
+        (0.6, 0.7, 21894.38 / 50000, 24693.80 / 50000, 27698.55 / 50000),
+        (0.7, 0.8, 27698.55 / 50000, 30906.07 / 50000, 34315.34 / 50000),
+        (0.8, 0.9, 34315.34 / 50000, 37925.84 / 50000, 41736.04 / 50000),
+        (0.9, 1.0, 41736.04 / 50000, 45745.95 / 50000, 1.0),
+        (1.0, 1.0, 1.0, np.nan, np.nan),
+    ]
+    exit_risk_labels = ["0.5", "0.6", "0.7", "0.8", "0.9", "1.0"]
+    exit_profiles = [
+        ("Conservative", 0), ("Moderate", 1), ("Aggressive", 2),
+        ("The Hodler", 3), ("YOLO", 4), ("Sea of Tranquility", 5),
+    ]
+
+    input_cols = st.columns([1.35, 1.0, 1.45, 1.2, 1.5])
+    with input_cols[0]:
+        st.markdown("**Enter amount of BTC**")
+        exit_amount = st.number_input("BTC amount", min_value=0.0, value=1.0, step=0.1, format="%.6f", key="exit_amount")
+    with input_cols[1]:
+        st.markdown("**Prices**")
+        exit_price_mode = st.radio("Price basis", ["Use Projected", "Use Current"], horizontal=True, key="exit_price_mode", label_visibility="collapsed")
+    with input_cols[2]:
+        st.markdown("&nbsp;", unsafe_allow_html=True)
+        exit_peak = st.number_input("Projected peak price", min_value=0.0, value=200000.0, step=1000.0, format="%.2f", key="exit_projected_peak")
+    with input_cols[3]:
+        st.markdown("**Selling at Risk Band's**")
+        exit_position = st.radio("Risk band position", ["Beginning", "Middle", "Top"], index=2, horizontal=True, key="exit_band_position", label_visibility="collapsed")
+    with input_cols[4]:
+        st.markdown("**Strategy**")
+        exit_distribution = st.radio("Distribution", ["Constant", "Linear", "Exponential"], index=1, horizontal=True, key="exit_distribution", label_visibility="collapsed")
+        st.caption("y + 2y + 3y + 4y …" if exit_distribution == "Linear" else ("y + 2y + 4y + 8y …" if exit_distribution == "Exponential" else "Equal amount per band"))
+
+    st.markdown("**Display values as**")
+    exit_display = st.radio("Display values", ["$", "%"], index=1, horizontal=True, key="exit_display", label_visibility="collapsed")
+
+    exit_reference_peak = float(exit_peak)
+    if exit_price_mode == "Use Current":
+        exit_reference_peak = float(display_price) if np.isfinite(display_price) and display_price > 0 else 0.0
+    exit_position_index = {"Beginning": 2, "Middle": 3, "Top": 4}[exit_position]
+    exit_band_price_rows = []
+    for band_start, band_end, start_ratio, middle_ratio, top_ratio in exit_band_ratios:
+        ratios = [start_ratio, middle_ratio, top_ratio]
+        exit_band_price_rows.append({
+            "Risk band": "1.0" if band_start == band_end else f"{band_start:.1f}-{band_end:.1f}",
+            "Start": exit_reference_peak * start_ratio if np.isfinite(start_ratio) and exit_reference_peak > 0 else np.nan,
+            "Middle": exit_reference_peak * middle_ratio if np.isfinite(middle_ratio) and exit_reference_peak > 0 else np.nan,
+            "Top": exit_reference_peak * top_ratio if np.isfinite(top_ratio) and exit_reference_peak > 0 else np.nan,
+            "Selected price": exit_reference_peak * ratios[exit_position_index - 2] if np.isfinite(ratios[exit_position_index - 2]) and exit_reference_peak > 0 else np.nan,
+        })
+
+    exit_allocation_rows = []
+    for strategy_name, first_index in exit_profiles:
+        active_count = len(exit_risk_labels) - first_index
+        if exit_distribution == "Constant":
+            weights = [1.0] * active_count
+        elif exit_distribution == "Exponential":
+            weights = [2.0 ** index for index in range(active_count)]
+        else:
+            weights = [float(index + 1) for index in range(active_count)]
+        allocations = [weight / sum(weights) * 100.0 for weight in weights]
+        table_row = {"Risk tolerance": strategy_name}
+        for index, risk_label in enumerate(exit_risk_labels):
+            if index < first_index:
+                table_row[risk_label] = ""
+                continue
+            allocation = allocations[index - first_index]
+            if exit_display == "%":
+                table_row[risk_label] = f"{allocation:.0f}%"
+            else:
+                sale_amount = exit_amount * allocation / 100.0
+                band_price = exit_band_price_rows[index]["Selected price"]
+                table_row[risk_label] = f"${sale_amount * band_price:,.2f}" if np.isfinite(band_price) else "N/E"
+        table_row["Total"] = "100%" if exit_display == "%" else (
+            f"${sum(exit_amount * allocation / 100.0 * exit_band_price_rows[first_index + offset]["Selected price"]
+                    for offset, allocation in enumerate(allocations)
+                    if np.isfinite(exit_band_price_rows[first_index + offset]["Selected price"])):,.2f}"
+            if all(np.isfinite(exit_band_price_rows[first_index + offset]["Selected price"]) for offset in range(active_count))
+            else "N/E"
+        )
+        exit_allocation_rows.append(table_row)
+
+    left_table, right_table = st.columns([2.0, 1.0])
+    with left_table:
+        exit_allocation_df = pd.DataFrame(exit_allocation_rows, columns=["Risk tolerance", *exit_risk_labels, "Total"])
+        st.dataframe(exit_allocation_df, use_container_width=True, hide_index=True)
+    with right_table:
+        exit_price_df = pd.DataFrame(exit_band_price_rows, columns=["Risk band", "Start", "Middle", "Top"])
+        for column in ["Start", "Middle", "Top"]:
+            exit_price_df[column] = exit_price_df[column].map(lambda value: "—" if pd.isna(value) else f"${value:,.2f}")
+        st.dataframe(exit_price_df, use_container_width=True, hide_index=True)
+
+    st.caption(
+        f"Band prices scale with the {'projected peak' if exit_price_mode == 'Use Projected' else 'current BTC price'}; "
+        "the reference ratios match the screenshot at a $50,000 peak. Allocations are normalized within each risk tolerance."
+    )
