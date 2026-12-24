@@ -1,6 +1,13 @@
 # Local Python environment
 .venv/
 venv/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.tsbuildinfo
+.env
+.env.*
+!.env.example
 
 # Python cache and bytecode
 __pycache__/

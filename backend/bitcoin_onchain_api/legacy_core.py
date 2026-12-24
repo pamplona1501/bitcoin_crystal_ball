@@ -1,0 +1,2149 @@
+# Temporary extraction of the existing Streamlit analytics and data functions. Keep formulas unchanged during UI migration.
+from __future__ import annotations
+
+from pathlib import Path
+from datetime import date, timedelta, datetime, timezone
+import sqlite3
+import math
+from typing import Any
+import re
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import requests
+import yfinance as yf
+
+ATTRIBUTION = "Data: Explore21 (CC BY 4.0) · 200W MA: Explore21 · Balanced Price: CoinSentry · Liquidation data: Blockmetric"
+API_BASE = "https://data.explore21.com/v1"
+
+METRICS = {
+    "price": {
+        "id": "bitcoin-price", "title": "BTC Price", "unit": "usd",
+        "description": "Daily BTC/USD close.",
+    },
+    "mvrv": {
+        "id": "bitcoin-mvrv-ratio", "title": "MVRV Ratio", "unit": "multiple",
+        "description": "Market value divided by realized value.",
+    },
+    "mvrv_z": {
+        "id": "bitcoin-mvrv-z-score", "title": "MVRV Z-Score", "unit": "number",
+        "description": "Market-cap premium over realized cap, scaled by market-cap volatility.",
+    },
+    "realized_price": {
+        "id": "bitcoin-realized-price", "title": "Realized Price", "unit": "usd",
+        "description": "Network-wide average cost basis. Explore21 also returns the STH realized price.",
+    },
+    "lth_realized_price": {
+        "id": "bitcoin-lth-realized-price", "title": "LTH Realized Price", "unit": "usd",
+        "description": "Average on-chain acquisition price of UTXOs held for at least 155 days.",
+    },
+    "supply_profit": {
+        "id": "bitcoin-percent-supply-in-profit", "title": "Supply in Profit", "unit": "percent",
+        "description": "Share of supply last moved below the current daily close.",
+    },
+    "puell": {
+        "id": "bitcoin-puell-multiple", "title": "Puell Multiple", "unit": "multiple",
+        "description": "Daily miner issuance value divided by its 365-day average.",
+    },
+    "ma_200w": {
+        "id": "bitcoin-200-week-moving-average", "title": "200-Week Moving Average", "unit": "usd",
+        "description": "Average of the last 1,400 daily closes.",
+    },
+    "mayer": {
+        "id": "bitcoin-mayer-multiple", "title": "Mayer Multiple", "unit": "multiple",
+        "description": "BTC price divided by its 200-day moving average.",
+    },
+    "realized_cap": {
+        "id": "bitcoin-realized-cap", "title": "Realized Cap", "unit": "usd",
+        "description": "Aggregate value of coins at the price when they last moved.",
+    },
+    "hashrate": {
+        "id": "bitcoin-hashrate", "title": "Hashrate", "unit": "number",
+        "description": "Network estimated hash rate, where available from the source catalog.",
+    },
+}
+
+# Exact column candidates. API responses can include more than one field per metric.
+
+DISPLAY_NAMES = {
+    "mayer_derived": "Mayer Multiple",
+    "price_vs_200w": "Price / 200-Week MA",
+    "puell": "Puell Multiple",
+    "mvrv": "MVRV Ratio",
+    "mvrv_z": "MVRV Z-Score",
+    "supply_profit": "Supply in Profit",
+    "realized_price": "Network Realized Price",
+    "lth_realized_price": "LTH Realized Price",
+    "sth_realized_price": "STH Realized Price",
+    "realized_cap": "Realized Cap",
+    "hashrate": "Hashrate",
+    "rsi_weekly": "Weekly RSI (14)",
+    "slow_stoch_k": "Slow Stochastic %K (14,3,3)",
+    "slow_stoch_d": "Slow Stochastic %D (14,3,3)",
+    "rsi_daily": "Daily RSI (14)",
+    "pi_cycle_ratio": "Pi Cycle Ratio",
+    "ma_200w": "200-Week Moving Average",
+    "balanced_price": "Balanced Price",
+}
+
+COLUMNS = {
+    "price": ["btc_close_usd", "price_usd", "close_usd", "close"],
+    "mvrv": ["mvrv_ratio"],
+    "mvrv_z": ["mvrv_z_score"],
+    "realized_price": ["realized_price_usd"],
+    "lth_realized_price": ["lth_realized_price_usd", "lth_realized_price", "long_term_holder_realized_price_usd"],
+    "supply_profit": ["percent_supply_in_profit"],
+    "puell": ["puell_multiple"],
+    "ma_200w": ["ma_200w_usd"],
+    "mayer": ["mayer_multiple"],
+    "realized_cap": ["realized_cap_usd"],
+    "hashrate": ["hashrate_eh_s", "hashrate_th_s", "hashrate"],
+}
+def fetch_metric(metric_id: str, start_date: str) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Explore21 daily metric endpoint. No API key required for the public tier."""
+    url = f"{API_BASE}/metrics/{metric_id}"
+    response = requests.get(
+        url,
+        params={"from": start_date},
+        headers={"User-Agent": "Bitcoin-On-Chain/1.1.0"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    rows = payload.get("data", [])
+    if isinstance(rows, dict):
+        rows = rows.get("data", rows.get("series", []))
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"No data rows returned for {metric_id}")
+
+    frame = pd.DataFrame(rows)
+    if "date" not in frame.columns:
+        raise ValueError(f"No 'date' field in {metric_id} response")
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce", utc=True).dt.tz_localize(None)
+    frame = frame.dropna(subset=["date"]).sort_values("date").drop_duplicates("date", keep="last")
+    return frame, payload
+
+
+def choose_column(frame: pd.DataFrame, candidates: list[str]) -> str | None:
+    for col in candidates:
+        if col in frame.columns:
+            return col
+    numeric = [
+        c for c in frame.columns
+        if c != "date" and pd.api.types.is_numeric_dtype(frame[c])
+    ]
+    return numeric[0] if numeric else None
+
+
+def fetch_lth_realized_price(start_date: str) -> tuple[pd.Series, str, str]:
+    """Fetch LTH cost basis from public cohort sources; latest-only fallback is not backfilled."""
+    errors = []
+    # Bitbo documents this five-column response: date, close, overall realized, STH, LTH.
+    try:
+        url = "https://charts.bitbo.io/api/v1/lth-sth-realized-price/"
+        response = requests.get(url, params={"start_date": start_date},
+                                headers={"User-Agent": "Mozilla/5.0 Bitcoin-On-Chain"}, timeout=20)
+        response.raise_for_status()
+        payload = response.json()
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        parsed = []
+        for row in rows:
+            if isinstance(row, (list, tuple)) and len(row) >= 5:
+                parsed.append((pd.to_datetime(row[0], errors="coerce"),
+                               pd.to_numeric(row[4], errors="coerce")))
+            elif isinstance(row, dict):
+                dt = row.get("date") or row.get("timestamp")
+                val = row.get("lth_realized_price") or row.get("lth_realized_price_usd")
+                parsed.append((pd.to_datetime(dt, errors="coerce"), pd.to_numeric(val, errors="coerce")))
+        frame = pd.DataFrame(parsed, columns=["date", "value"]).dropna()
+        if not frame.empty:
+            series = pd.Series(frame["value"].astype(float).to_numpy(),
+                               index=pd.DatetimeIndex(frame["date"]), name="lth_realized_price")
+            series = series[~series.index.duplicated(keep="last")].sort_index()
+            series = series.loc[series.index >= pd.Timestamp(start_date)]
+            if not series.empty and (series > 100).any():
+                return series, "Bitbo · LTH/STH historical API", "https://bitbo.io/api/docs/endpoints/lth-sth-realized-price"
+        errors.append(f"Bitbo API returned no usable LTH series (HTTP {response.status_code})")
+    except Exception as exc:
+        errors.append(f"Bitbo API: {exc}")
+
+    # BGeometrics' LTH chart is real; try alternate documented chart/API slugs.
+    for slug in ("realized_price_lth", "lth-realized-price", "realized-price-lth"):
+        try:
+            series = pd.to_numeric(fetch_bgeometrics_series(slug, start_date), errors="coerce").dropna()
+            if not series.empty and (series > 100).any():
+                series.name = "lth_realized_price"
+                return series, f"BGeometrics · {slug}", "https://charts.bgeometrics.com/lth_realized_price.html"
+        except Exception as exc:
+            errors.append(f"BGeometrics {slug}: {exc}")
+
+    # NodeWitness publishes a dated weekly UTXO snapshot; preserve it as one point only.
+    try:
+        url = "https://nodewitness.com/en/charts/bitcoin-sth-lth-realized-price-chart/"
+        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0 Bitcoin-On-Chain"}, timeout=20)
+        response.raise_for_status()
+        text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", response.text))
+        match = re.search(
+            r"long-term holder realized price is\s*\$([\d,]+(?:\.\d+)?)\s*\(([^)]*?)\s+snapshot",
+            text, re.I)
+        if match:
+            value = float(match.group(1).replace(",", ""))
+            date_match = re.search(r"([A-Za-z]+\s+\d{1,2},\s+\d{4})", match.group(2))
+            observed = pd.to_datetime(date_match.group(1), errors="coerce") if date_match else pd.Timestamp.utcnow().normalize()
+            if value > 100 and pd.notna(observed):
+                series = pd.Series([value], index=[pd.Timestamp(observed).normalize()], name="lth_realized_price")
+                return series, "NodeWitness · latest weekly UTXO snapshot (latest-only)", url
+        errors.append("NodeWitness page did not expose a parsable LTH snapshot")
+    except Exception as exc:
+        errors.append(f"NodeWitness: {exc}")
+    raise ValueError(" | ".join(errors))
+
+
+def load_market_data(start_date: str) -> tuple[pd.DataFrame, dict[str, dict[str, Any]], list[str]]:
+    parts: list[pd.DataFrame] = []
+    metadata: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    try:
+        yahoo_market = fetch_yahoo_ohlcv(start_date)
+        if not yahoo_market.empty:
+            parts.append(yahoo_market)
+            metadata["price"] = {"metric_id":"BTC-USD", "field":"Close",
+                                 "license":"Yahoo Finance terms", "chart_url":"https://finance.yahoo.com/quote/BTC-USD/"}
+    except Exception as exc:
+        errors.append(f"BTC Price (Yahoo Finance): {exc}")
+
+    for key, spec in METRICS.items():
+        if key in ("price", "lth_realized_price"):
+            continue
+        try:
+            frame, payload = fetch_metric(spec["id"], start_date)
+            value_col = choose_column(frame, COLUMNS.get(key, []))
+            if value_col is None:
+                raise ValueError(f"No numeric value column found; fields: {list(frame.columns)}")
+            selected = frame[["date", value_col]].copy()
+            selected[value_col] = pd.to_numeric(selected[value_col], errors="coerce")
+            selected = selected.rename(columns={value_col: key}).set_index("date")
+            parts.append(selected)
+            metadata[key] = {
+                "metric_id": spec["id"],
+                "field": value_col,
+                "as_of_block": payload.get("as_of_block"),
+                "license": payload.get("license", "See provider terms"),
+                "chart_url": payload.get("chart_url") or payload.get("metric", {}).get("chart_url"),
+            }
+
+            # Realized-price endpoint also publishes the STH realized-price series.
+            if key == "realized_price" and "sth_realized_price_usd" in frame.columns:
+                sth = frame[["date", "sth_realized_price_usd"]].copy()
+                sth["sth_realized_price"] = pd.to_numeric(sth.pop("sth_realized_price_usd"), errors="coerce")
+                parts.append(sth.set_index("date"))
+        except Exception as exc:
+            if key != "lth_realized_price":
+                errors.append(f'{spec["title"]}: {exc}')
+
+    try:
+        lth, lth_source, lth_url = fetch_lth_realized_price(start_date)
+        parts.append(lth.to_frame("lth_realized_price"))
+        metadata["lth_realized_price"] = {
+            "metric_id": lth_source, "field": "lth_realized_price",
+            "license": "See source terms; cite provider", "chart_url": lth_url,
+        }
+    except Exception as exc:
+        errors.append(f"LTH Realized Price unavailable from verified sources: {exc}")
+
+    if not parts:
+        return pd.DataFrame(), metadata, errors
+
+    data = pd.concat(parts, axis=1).sort_index()
+    data = data[~data.index.duplicated(keep="last")].ffill()
+
+    # Technical indicators calculated from the BTC daily close series.
+    if "price" in data.columns:
+        close = pd.to_numeric(data["price"], errors="coerce")
+        data["ma_200d"] = close.rolling(200, min_periods=200).mean()
+        data["ma_111d"] = close.rolling(111, min_periods=111).mean()
+        data["ma_350d"] = close.rolling(350, min_periods=350).mean()
+        data["ma_350d_x2"] = 2 * data["ma_350d"]
+        data["pi_cycle_ratio"] = data["ma_111d"] / data["ma_350d_x2"].replace(0, np.nan)
+        data["price_vs_200w"] = close / data["ma_200w"].replace(0, np.nan) if "ma_200w" in data else np.nan
+        data["mayer_derived"] = close / data["ma_200d"].replace(0, np.nan)
+        data["ema_20d"] = close.ewm(span=20, adjust=False, min_periods=20).mean()
+        data["ema_50d"] = close.ewm(span=50, adjust=False, min_periods=50).mean()
+        data["ema_200d"] = close.ewm(span=200, adjust=False, min_periods=200).mean()
+        data["ma_50d"] = close.rolling(50, min_periods=50).mean()
+        if {"high","low"}.issubset(data.columns):
+            prev_close = close.shift(1)
+            tr = pd.concat([
+                pd.to_numeric(data["high"],errors="coerce")-pd.to_numeric(data["low"],errors="coerce"),
+                (pd.to_numeric(data["high"],errors="coerce")-prev_close).abs(),
+                (pd.to_numeric(data["low"],errors="coerce")-prev_close).abs()
+            ],axis=1).max(axis=1)
+            data["atr_14d"] = tr.rolling(14,min_periods=14).mean()
+
+        # Wilder-style RSI. Weekly RSI uses weekly closing observations.
+        def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+            change = series.diff()
+            avg_gain = change.clip(lower=0).ewm(alpha=1/period, adjust=False, min_periods=period).mean()
+            avg_loss = (-change.clip(upper=0)).ewm(alpha=1/period, adjust=False, min_periods=period).mean()
+            rs = avg_gain / avg_loss.replace(0, np.nan)
+            result = 100 - 100 / (1 + rs)
+            result = result.where(avg_loss.ne(0), 100)
+            return result
+        # Daily RSI: Wilder's original initialization (first 14-period SMA),
+        # followed by Wilder smoothing. Calculate only from genuine daily closes.
+        def calc_rsi_wilder(series: pd.Series, period: int = 14) -> pd.Series:
+            values = pd.to_numeric(series, errors="coerce").dropna()
+            delta = values.diff()
+            gains = delta.clip(lower=0)
+            losses = -delta.clip(upper=0)
+            avg_gain = pd.Series(np.nan, index=values.index, dtype=float)
+            avg_loss = pd.Series(np.nan, index=values.index, dtype=float)
+            if len(values) <= period:
+                return pd.Series(np.nan, index=series.index, dtype=float)
+            avg_gain.iloc[period] = gains.iloc[1:period+1].mean()
+            avg_loss.iloc[period] = losses.iloc[1:period+1].mean()
+            for j in range(period+1, len(values)):
+                avg_gain.iloc[j] = (avg_gain.iloc[j-1] * (period-1) + gains.iloc[j]) / period
+                avg_loss.iloc[j] = (avg_loss.iloc[j-1] * (period-1) + losses.iloc[j]) / period
+            rs = avg_gain / avg_loss.replace(0, np.nan)
+            result = 100 - 100 / (1 + rs)
+            result = result.where(avg_loss.ne(0), 100.0)
+            result = result.where(~(avg_gain.eq(0) & avg_loss.eq(0)), 50.0)
+            return result.reindex(series.index)
+
+        # Daily RSI uses the unfilled daily close series. Weekly RSI remains on
+        # weekly closes using the existing calculation, as requested.
+        data["rsi_daily"] = calc_rsi_wilder(close)
+        weekly_close = close.resample("W-SUN").last()
+        data["rsi_weekly"] = calc_rsi(weekly_close).reindex(data.index, method="ffill")
+
+        # Slow Stochastic (14, 3, 3), based on weekly OHLC bars.
+        weekly_high = (pd.to_numeric(data["high"], errors="coerce").resample("W-SUN").max()
+                       if "high" in data.columns else weekly_close)
+        weekly_low = (pd.to_numeric(data["low"], errors="coerce").resample("W-SUN").min()
+                      if "low" in data.columns else weekly_close)
+        lowest_14w = weekly_low.rolling(14, min_periods=14).min()
+        highest_14w = weekly_high.rolling(14, min_periods=14).max()
+        fast_k = 100 * (weekly_close - lowest_14w) / (highest_14w - lowest_14w).replace(0, np.nan)
+        slow_k = fast_k.rolling(3, min_periods=3).mean()
+        slow_d = slow_k.rolling(3, min_periods=3).mean()
+        cross_up = (slow_k.shift(1) <= slow_d.shift(1)) & (slow_k > slow_d)
+        cross_down = (slow_k.shift(1) >= slow_d.shift(1)) & (slow_k < slow_d)
+        data["slow_stoch_k"] = slow_k.reindex(data.index, method="ffill")
+        data["slow_stoch_d"] = slow_d.reindex(data.index, method="ffill")
+        data["slow_stoch_bull_cross"] = cross_up.reindex(data.index, method="ffill").fillna(False)
+        data["slow_stoch_bear_cross"] = cross_down.reindex(data.index, method="ffill").fillna(False)
+
+        # Bull Market Support Band: 20-week SMA and 21-week EMA on weekly closes.
+        bmsb_sma = weekly_close.rolling(20, min_periods=20).mean()
+        bmsb_ema = weekly_close.ewm(span=21, adjust=False, min_periods=21).mean()
+        data["bmsb_sma20w"] = bmsb_sma.reindex(data.index, method="ffill")
+        data["bmsb_ema21w"] = bmsb_ema.reindex(data.index, method="ffill")
+        data["bmsb_lower"] = pd.concat([data["bmsb_sma20w"], data["bmsb_ema21w"]], axis=1).min(axis=1)
+        data["bmsb_upper"] = pd.concat([data["bmsb_sma20w"], data["bmsb_ema21w"]], axis=1).max(axis=1)
+        data["bmsb_state"] = np.select(
+            [close > data["bmsb_upper"], close < data["bmsb_lower"]],
+            ["Above band", "Below band"], default="Inside band"
+        )
+
+        # Golden Ratio Multiplier reference lines, based on the 350-day SMA.
+        data["golden_1_6x"] = data["ma_350d"] * 1.6
+        data["golden_2_4x"] = data["ma_350d"] * 2.4
+        data["golden_3_6x"] = data["ma_350d"] * 3.6
+
+        # Descriptive log-linear channel fitted over selected visible history.
+        # This is not a fixed/proprietary Power Law model.
+        valid = close.dropna()
+        if len(valid) >= 365 and (valid > 0).all():
+            x = (valid.index - valid.index.min()).days.to_numpy(dtype=float)
+            y = np.log(valid.to_numpy(dtype=float))
+            slope, intercept = np.polyfit(x, y, 1)
+            fitted = np.exp(intercept + slope * x)
+            residual = y - (intercept + slope * x)
+            sigma = float(np.std(residual))
+            mid = pd.Series(fitted, index=valid.index).reindex(data.index)
+            data["log_band_mid"] = mid
+            data["log_band_upper"] = mid * np.exp(2 * sigma)
+            data["log_band_lower"] = mid * np.exp(-2 * sigma)
+
+    if {"price", "lth_realized_price"}.issubset(data.columns):
+        data["price_vs_lth_realized"] = data["price"] / data["lth_realized_price"].replace(0, np.nan)
+
+    return data, metadata, errors
+
+
+def expanding_percentile(series: pd.Series) -> pd.Series:
+    """Exact expanding average-rank percentile using a Fenwick tree (O(n log n))."""
+    s = pd.to_numeric(series, errors="coerce")
+    values = s.to_numpy(dtype=float)
+    valid = np.isfinite(values)
+    result = np.full(len(values), np.nan, dtype=float)
+    if valid.sum() < 180:
+        return pd.Series(result, index=s.index, name=s.name)
+
+    unique = np.unique(values[valid])
+    ranks = np.searchsorted(unique, values[valid])
+    tree = np.zeros(len(unique) + 1, dtype=np.int64)
+
+    def prefix_sum(pos: int) -> int:
+        total = 0
+        while pos > 0:
+            total += int(tree[pos])
+            pos -= pos & -pos
+        return total
+
+    def add(pos: int) -> None:
+        pos += 1
+        while pos < len(tree):
+            tree[pos] += 1
+            pos += pos & -pos
+
+    count = 0
+    valid_positions = np.flatnonzero(valid)
+    for position, rank in zip(valid_positions, ranks):
+        less = prefix_sum(int(rank))
+        less_or_equal = prefix_sum(int(rank) + 1)
+        equal_including_current = less_or_equal - less + 1
+        count += 1
+        if count >= 180:
+            average_rank = less + (equal_including_current + 1) / 2.0
+            result[position] = average_rank / count * 100.0
+        add(int(rank))
+    return pd.Series(result, index=s.index, name=s.name)
+
+
+def add_point_in_time_fair_value(data: pd.DataFrame) -> pd.DataFrame:
+    """
+    Expanding log-linear fair value using only observations strictly before each date.
+    Regression: log(price) = alpha + beta * log(days since Bitcoin genesis).
+    """
+    out = data.copy()
+    if "price" not in out.columns:
+        return out
+    close = pd.to_numeric(out["price"], errors="coerce")
+    valid = close.notna() & (close > 0)
+    out["long_term_fair_value"] = np.nan
+    out["fair_value_ratio"] = np.nan
+    out["fair_value_risk_pct"] = np.nan
+    if int(valid.sum()) < 400:
+        return out
+
+    prices = close.loc[valid].to_numpy(dtype=float)
+    dates = close.loc[valid].index
+    genesis = pd.Timestamp("2009-01-03")
+    elapsed_days = np.maximum((dates - genesis).days.to_numpy(dtype=float), 1.0)
+    x = np.log(elapsed_days)
+    y = np.log(prices)
+    n_obs = np.arange(len(x), dtype=float)
+
+    # Cumulative moments shifted by one observation: today's price never fits
+    # today's fair value. This avoids future leakage in the historical backtest.
+    sx_all = np.cumsum(x)
+    sy_all = np.cumsum(y)
+    sxx_all = np.cumsum(x*x)
+    sxy_all = np.cumsum(x*y)
+    prior_sx = np.r_[0.0, sx_all[:-1]]
+    prior_sy = np.r_[0.0, sy_all[:-1]]
+    prior_sxx = np.r_[0.0, sxx_all[:-1]]
+    prior_sxy = np.r_[0.0, sxy_all[:-1]]
+    n_prior = n_obs
+
+    denominator = n_prior * prior_sxx - prior_sx**2
+    valid_fit = (n_prior >= 365) & (denominator > 1e-12)
+    slope = np.full(len(x), np.nan)
+    intercept = np.full(len(x), np.nan)
+    slope[valid_fit] = (
+        n_prior[valid_fit] * prior_sxy[valid_fit]
+        - prior_sx[valid_fit] * prior_sy[valid_fit]
+    ) / denominator[valid_fit]
+    intercept[valid_fit] = (
+        prior_sy[valid_fit] - slope[valid_fit] * prior_sx[valid_fit]
+    ) / n_prior[valid_fit]
+    fair_value = np.full(len(x), np.nan)
+    fair_value[valid_fit] = np.exp(
+        np.clip(intercept[valid_fit] + slope[valid_fit] * x[valid_fit], -30, 30)
+    )
+    ratio = prices / fair_value
+    fv_series = pd.Series(fair_value, index=dates).reindex(out.index)
+    ratio_series = pd.Series(ratio, index=dates).reindex(out.index)
+    out["long_term_fair_value"] = fv_series
+    out["fair_value_ratio"] = ratio_series
+    out["fair_value_risk_pct"] = expanding_percentile(ratio_series)
+    return out
+
+
+def historical_cycle_risk_backtest(
+    data: pd.DataFrame,
+    baseline_risk: pd.Series,
+    adjusted_risk: pd.Series,
+) -> pd.DataFrame:
+    """Descriptive point-in-time comparison at major cycle lows and the 2020 stress event."""
+    events = [
+        ("2015 bear-market low", "2015-01-14", "Cycle low"),
+        ("2018 bear-market low", "2018-12-15", "Cycle low"),
+        ("2020 COVID shock", "2020-03-13", "Stress test"),
+        ("2022 bear-market low", "2022-11-21", "Cycle low"),
+    ]
+    if "price" not in data:
+        return pd.DataFrame()
+    rows = []
+    price = pd.to_numeric(data["price"], errors="coerce").dropna()
+    for label, date_text, event_type in events:
+        target = pd.Timestamp(date_text)
+        if price.empty or target < price.index.min() or target > price.index.max():
+            continue
+        pos = int(np.argmin(np.abs((price.index - target).days)))
+        event_date = price.index[pos]
+        window_start = event_date - pd.Timedelta(days=180)
+        price_at_event = float(price.iloc[pos])
+        base_at = baseline_risk.reindex([event_date]).iloc[0] if event_date in baseline_risk.index else np.nan
+        adj_at = adjusted_risk.reindex([event_date]).iloc[0] if event_date in adjusted_risk.index else np.nan
+        base_window = baseline_risk.loc[(baseline_risk.index >= window_start) & (baseline_risk.index <= event_date)].dropna()
+        adj_window = adjusted_risk.loc[(adjusted_risk.index >= window_start) & (adjusted_risk.index <= event_date)].dropna()
+        rows.append({
+            "Event": label,
+            "Type": event_type,
+            "Reference date": date_text,
+            "Matched data date": event_date.strftime("%Y-%m-%d"),
+            "BTC close": price_at_event,
+            "Baseline risk at event": float(base_at) if pd.notna(base_at) else np.nan,
+            "Fair-value model risk at event": float(adj_at) if pd.notna(adj_at) else np.nan,
+            "Lowest baseline risk in prior 180d": float(base_window.min()) if not base_window.empty else np.nan,
+            "Lowest fair-value risk in prior 180d": float(adj_window.min()) if not adj_window.empty else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
+def _risk_metric_baseline(bottom: pd.Series, top: pd.Series, data: pd.DataFrame) -> pd.Series:
+    """v1.1.1 reference model, retained unchanged for apples-to-apples comparison."""
+    base = (top * 0.75 + (100 - bottom) * 0.25).clip(0, 100) / 100.0
+    if "fear_greed" in data.columns and data["fear_greed"].notna().sum() >= 180:
+        sentiment_pct = expanding_percentile(data["fear_greed"]) / 100.0
+        base = (base * 0.85 + sentiment_pct * 0.15).where(sentiment_pct.notna(), base)
+    return base
+
+
+def fetch_fear_greed_history(start_date: str) -> pd.Series:
+    """Alternative.me daily Crypto Fear & Greed history, aligned by UTC date."""
+    url = "https://api.alternative.me/fng/"
+    response = requests.get(
+        url, params={"limit": 0, "format": "json"},
+        headers={"User-Agent": "Bitcoin-On-Chain-Crystal-Ball/1.1.0"},
+        timeout=20,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    rows = payload.get("data", []) if isinstance(payload, dict) else []
+    if not rows:
+        raise ValueError("Fear & Greed API returned no historical observations")
+    frame = pd.DataFrame(rows)
+    frame["date"] = pd.to_datetime(
+        pd.to_numeric(frame["timestamp"], errors="coerce"),
+        unit="s", utc=True, errors="coerce"
+    ).dt.tz_localize(None).dt.normalize()
+    frame["fear_greed"] = pd.to_numeric(frame["value"], errors="coerce")
+    frame = frame.dropna(subset=["date", "fear_greed"]).sort_values("date")
+    series = frame.drop_duplicates("date", keep="last").set_index("date")["fear_greed"]
+    series = series.loc[series.index >= pd.Timestamp(start_date)]
+    series.name = "fear_greed"
+    return series
+
+
+def score_models(data: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series, pd.DataFrame]:
+    """Build bottom/top scores and a fair-value-aware 0–1 Risk Metric."""
+    candidates = {
+        "mvrv_z": 25,
+        "mvrv": 15,
+        "supply_profit": 20,
+        "puell": 15,
+        "mayer_derived": 10,
+        "price_vs_200w": 15,
+        "price_vs_lth_realized": 10,
+    }
+    components: dict[str, pd.Series] = {}
+    weights: dict[str, float] = {}
+    for key, weight in candidates.items():
+        if key in data.columns and data[key].notna().sum() >= 180:
+            components[key] = expanding_percentile(data[key])
+            weights[key] = float(weight)
+
+    if not components:
+        empty = pd.Series(index=data.index, dtype=float)
+        return empty, empty, empty, pd.DataFrame(index=data.index)
+
+    comp = pd.DataFrame(components, index=data.index)
+    total_weight = sum(weights.values())
+    normalized = {k: v / total_weight for k, v in weights.items()}
+    top = sum(comp[k] * normalized[k] for k in comp.columns)
+    bottom = sum((100 - comp[k]) * normalized[k] for k in comp.columns)
+    # Risk Metric measures elevated valuation / cycle risk; top score is its
+    # more directly interpretable companion, averaged with technical risk.
+    risk_base = ((top * 0.75 + (100 - bottom) * 0.25).clip(0, 100)) / 100.0
+    # Preserve the v1.1.1 Risk Metric as the baseline, then add a modest
+    # long-term fair-value deviation overlay when sufficient point-in-time data exists.
+    if "fear_greed" in data.columns and data["fear_greed"].notna().sum() >= 180:
+        fng_percentile = expanding_percentile(data["fear_greed"]) / 100.0
+        baseline_risk = (risk_base * 0.85 + fng_percentile * 0.15).where(fng_percentile.notna(), risk_base)
+    else:
+        baseline_risk = risk_base
+    if "fair_value_risk_pct" in data.columns and data["fair_value_risk_pct"].notna().sum() >= 180:
+        fair_value_risk = data["fair_value_risk_pct"] / 100.0
+        risk = (baseline_risk * 0.85 + fair_value_risk * 0.15).where(fair_value_risk.notna(), baseline_risk)
+    else:
+        risk = baseline_risk
+    # A lone qualifying indicator still supports a transparent provisional
+    # signal. With multiple indicators, preserve the existing one-missing-input
+    # tolerance and the minimum of two required observations.
+    required_components = 1 if len(comp.columns) == 1 else max(2, len(comp.columns) - 1)
+    enough = comp.notna().sum(axis=1) >= required_components
+    top = top.where(enough)
+    bottom = bottom.where(enough)
+    risk = risk.where(enough)
+    return bottom, top, risk, comp
+
+
+def calculate_price_trend_risk(
+    price_history: pd.DataFrame,
+    current_price: float | None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Apply the Bitcoin-Risk-Metric-V2 price/SMA formula to BTC daily closes."""
+    empty_history = pd.DataFrame(columns=["price", "ma_374", "preavg", "risk"])
+    empty_levels = pd.DataFrame(columns=["Risk Level", "Model-implied BTC Price"])
+    if price_history.empty or "price" not in price_history.columns:
+        return empty_history, empty_levels
+
+    close = pd.to_numeric(price_history["price"], errors="coerce").dropna()
+    if close.empty:
+        return empty_history, empty_levels
+    close.index = pd.to_datetime(close.index, utc=True, errors="coerce").tz_convert(None).normalize()
+    close = close[~close.index.isna()]
+    close = close[close > 0].groupby(level=0).last().sort_index()
+    if close.empty:
+        return empty_history, empty_levels
+
+    # Match the source model's latest-price update while avoiding a duplicate
+    # daily observation when Yahoo already has a row for today.
+    if current_price is not None and np.isfinite(float(current_price)) and float(current_price) > 0:
+        today_utc = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+        close.loc[today_utc] = float(current_price)
+        close = close.sort_index()
+
+    ma_374 = close.rolling(374, min_periods=1).mean()
+    row_index = np.arange(len(close), dtype=float)
+    preavg = (np.log(close) - np.log(ma_374)) * np.power(row_index, 0.395)
+    running_min = preavg.cummin()
+    running_max = preavg.cummax()
+    spread = (running_max - running_min).replace(0, np.nan)
+    risk = ((preavg - running_min) / spread).clip(0, 1)
+    history = pd.DataFrame({"price": close, "ma_374": ma_374, "preavg": preavg, "risk": risk})
+
+    latest_index = float(len(history) - 1)
+    index_factor = latest_index ** 0.395
+    if index_factor <= 0 or not np.isfinite(index_factor):
+        return history, empty_levels
+
+    lo = float(running_min.iloc[-1])
+    hi = float(running_max.iloc[-1])
+    latest_ma = float(ma_374.iloc[-1])
+    levels = np.arange(0.0, 1.0, 0.1)
+    implied_prices = [
+        float(np.exp((lo + level * (hi - lo)) / index_factor + np.log(latest_ma)))
+        for level in levels
+    ]
+    price_levels = pd.DataFrame({
+        "Risk Level": np.round(levels, 1),
+        "Model-implied BTC Price": np.round(implied_prices).astype(int),
+    })
+    return history, price_levels
+
+
+
+def _fit_logistic_regression(x: np.ndarray, y: np.ndarray, l2: float = 1.5,
+                             iterations: int = 1200, learning_rate: float = 0.08) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Small deterministic L2 logistic model using NumPy only."""
+    mean = np.nanmean(x, axis=0)
+    scale = np.nanstd(x, axis=0)
+    scale = np.where(scale < 1e-8, 1.0, scale)
+    xs = np.clip((x - mean) / scale, -5, 5)
+    design = np.column_stack([np.ones(len(xs)), xs])
+    weights = np.zeros(design.shape[1], dtype=float)
+    prevalence = float(np.clip(np.mean(y), 1e-5, 1-1e-5))
+    weights[0] = math.log(prevalence / (1 - prevalence))
+    for step in range(iterations):
+        logits = np.clip(design @ weights, -30, 30)
+        probabilities = 1.0 / (1.0 + np.exp(-logits))
+        gradient = (design.T @ (probabilities - y)) / len(y)
+        gradient[1:] += l2 * weights[1:] / len(y)
+        weights -= learning_rate * gradient
+    return weights, mean, scale
+
+
+def _logistic_predict(x: np.ndarray, model: tuple[np.ndarray, np.ndarray, np.ndarray]) -> np.ndarray:
+    weights, mean, scale = model
+    xs = np.clip((x - mean) / scale, -5, 5)
+    logits = np.clip(np.column_stack([np.ones(len(xs)), xs]) @ weights, -30, 30)
+    return 1.0 / (1.0 + np.exp(-logits))
+
+
+def _binary_auc(y_true: np.ndarray, probabilities: np.ndarray) -> float:
+    """Rank-based ROC AUC; returns NaN when the holdout contains one class."""
+    y = np.asarray(y_true, dtype=int)
+    p = np.asarray(probabilities, dtype=float)
+    positives = int(y.sum())
+    negatives = len(y) - positives
+    if positives == 0 or negatives == 0:
+        return float("nan")
+    ranks = pd.Series(p).rank(method="average").to_numpy()
+    return float((ranks[y == 1].sum() - positives * (positives + 1) / 2) /
+                 (positives * negatives))
+
+
+def cycle_forecast_model(data: pd.DataFrame, components: pd.DataFrame,
+                         horizon_days: int = 180) -> dict[str, Any]:
+    """
+    Experimental forward-outcome model.
+
+    Bottom proxy: at least +30% upside from the current close is reached within
+    the next horizon_days. Top proxy: at least -25% downside is reached.
+    These are forward outcome labels, not exact turning-point labels.
+    """
+    result: dict[str, Any] = {"available": False, "reason": "Insufficient history"}
+    if "price" not in data or components.empty:
+        return result
+
+    feature_cols = [c for c in [
+        "mvrv_z", "mvrv", "supply_profit", "puell", "mayer_derived",
+        "price_vs_200w", "price_vs_lth_realized", "fear_greed_pct", "fair_value_risk_pct"
+    ] if c in components.columns]
+    if len(feature_cols) < 3:
+        result["reason"] = "Fewer than three usable on-chain features"
+        return result
+
+    prices = pd.to_numeric(data["price"], errors="coerce").to_numpy(dtype=float)
+    x_frame = components[feature_cols].apply(pd.to_numeric, errors="coerce")
+    n = min(len(prices), len(x_frame))
+    prices = prices[-n:]
+    x_frame = x_frame.iloc[-n:].copy()
+    index = x_frame.index
+
+    if n <= horizon_days + 500:
+        result["reason"] = f"Need more than {horizon_days + 500} daily observations"
+        return result
+
+    # Forward extrema: the current day's close is excluded from its own label.
+    windows = np.lib.stride_tricks.sliding_window_view(prices[1:], horizon_days)
+    usable_n = len(windows)
+    current_prices = prices[:usable_n]
+    future_max = np.nanmax(windows, axis=1)
+    future_min = np.nanmin(windows, axis=1)
+    rally_y = ((future_max / current_prices) - 1.0 >= 0.30).astype(int)
+    drawdown_y = ((future_min / current_prices) - 1.0 <= -0.25).astype(int)
+
+    x_all = x_frame.iloc[:usable_n].to_numpy(dtype=float)
+    valid = np.isfinite(current_prices) & (current_prices > 0) & np.isfinite(x_all).all(axis=1)
+    x_all = x_all[valid]
+    rally_y = rally_y[valid]
+    drawdown_y = drawdown_y[valid]
+    valid_index = index[:usable_n][valid]
+
+    if len(x_all) < 500:
+        result["reason"] = "Not enough complete historical feature rows"
+        return result
+
+    # Chronological holdout with a full horizon purge to prevent target leakage.
+    split = int(len(x_all) * 0.80)
+    train_end = max(0, split - horizon_days)
+    x_train = x_all[:train_end]
+    x_test = x_all[split:]
+    if len(x_train) < 250 or len(x_test) < 60:
+        result["reason"] = "Not enough data for a purged chronological holdout"
+        return result
+
+    outputs: dict[str, Any] = {}
+    for name, y in [("bottom", rally_y), ("top", drawdown_y)]:
+        y_train, y_test = y[:train_end], y[split:]
+        positives_train = int(y_train.sum())
+        negatives_train = int(len(y_train) - positives_train)
+        positives_test = int(y_test.sum())
+        negatives_test = int(len(y_test) - positives_test)
+        if min(positives_train, negatives_train) < 20 or min(positives_test, negatives_test) < 5:
+            outputs[name] = {
+                "available": False,
+                "reason": "Too few positive or negative historical events",
+                "train_events": positives_train,
+                "test_events": positives_test,
+            }
+            continue
+
+        validation_model = _fit_logistic_regression(x_train, y_train)
+        test_probability = _logistic_predict(x_test, validation_model)
+        auc = _binary_auc(y_test, test_probability)
+        brier = float(np.mean((test_probability - y_test) ** 2))
+        baseline = float(np.mean(y_test))
+        baseline_brier = float(np.mean((baseline - y_test) ** 2))
+        brier_skill = (1 - brier / baseline_brier) if baseline_brier > 0 else float("nan")
+
+        # Final model uses only samples whose complete forward outcome is already known.
+        final_model = _fit_logistic_regression(x_all, y)
+        latest_x = x_frame.iloc[[-1]].reindex(columns=feature_cols).to_numpy(dtype=float)
+        latest_valid = np.isfinite(latest_x).all()
+        current_probability = float(_logistic_predict(latest_x, final_model)[0]) if latest_valid else float("nan")
+
+        outputs[name] = {
+            "available": bool(np.isfinite(current_probability)),
+            "probability": current_probability,
+            "auc": auc,
+            "brier": brier,
+            "brier_skill": brier_skill,
+            "test_n": int(len(y_test)),
+            "test_events": positives_test,
+            "train_events": positives_train,
+            "holdout_dates": [str(pd.Timestamp(d).date()) for d in valid_index[split:]],
+            "holdout_actual": y_test.astype(int).tolist(),
+            "holdout_probability": test_probability.astype(float).tolist(),
+        }
+
+    result = {
+        "available": any(outputs.get(k, {}).get("available", False) for k in ("bottom", "top")),
+        "reason": None,
+        "horizon_days": int(horizon_days),
+        "feature_count": int(len(feature_cols)),
+        "features": feature_cols,
+        "sample_count": int(len(x_all)),
+        "train_end": str(pd.Timestamp(valid_index[train_end - 1]).date()),
+        "holdout_start": str(pd.Timestamp(valid_index[split]).date()),
+        "bottom": outputs.get("bottom", {}),
+        "top": outputs.get("top", {}),
+    }
+    return result
+
+
+def fmt(value: Any, unit: str = "number") -> str:
+    if value is None or pd.isna(value):
+        return "—"
+    value = float(value)
+    if unit == "usd":
+        return f"${value:,.0f}"
+    if unit == "percent":
+        return f"{value:.1f}%"
+    if unit == "multiple":
+        return f"{value:.2f}"
+    return f"{value:.2f}"
+
+
+def regime(score: Any) -> tuple[str, str]:
+    if score is None or pd.isna(score):
+        return "Insufficient history", "#94a3b8"
+    score = float(score)
+    if score < 0.20:
+        return "Very Low", "#36b37e"
+    if score < 0.40:
+        return "Low", "#8acb88"
+    if score < 0.60:
+        return "Moderate", "#e4c45c"
+    if score < 0.80:
+        return "High", "#e89a52"
+    return "Extreme", "#dc6666"
+
+
+
+
+def indicator_signal(key: str, latest: pd.Series, components: pd.DataFrame) -> tuple[str, str, str]:
+    """Return a consistent Bottom/Top/Neutral label and color for a metric card.
+
+    Where the main score model already has a historical percentile component,
+    use that same percentile. For supporting metrics, use explicit transparent
+    thresholds or compare the value with BTC spot where appropriate.
+    """
+    value = latest.get(key, np.nan)
+    percentile = np.nan
+
+    if key in components.columns and components[key].notna().any():
+        percentile = float(components[key].dropna().iloc[-1])
+
+    # The score-model percentiles represent elevated readings: low percentile
+    # = historically depressed (bottom-like), high percentile = elevated (top-like).
+    if pd.notna(percentile):
+        if percentile <= 20:
+            return "BOTTOM", "BOTTOM", "#36b37e"
+        if percentile >= 80:
+            return "TOP", "TOP", "#dc6666"
+        return "NEUTRAL", "NEUTRAL", "#718096"
+
+    if pd.isna(value):
+        return "NEUTRAL", "N/A", "#718096"
+
+    value = float(value)
+    # Supporting metrics not included in the weighted score.
+    if key == "rsi_weekly":
+        if value <= 35:
+            return "BOTTOM", "BOTTOM", "#36b37e"
+        if value >= 70:
+            return "TOP", "TOP", "#dc6666"
+    elif key == "pi_cycle_ratio":
+        if value >= 0.90:
+            return "TOP", "TOP", "#dc6666"
+        if value <= 0.55:
+            return "BOTTOM", "BOTTOM", "#36b37e"
+    elif key == "realized_price":
+        spot = latest.get("price", np.nan)
+        if pd.notna(spot) and spot <= value:
+            return "BOTTOM", "BOTTOM", "#36b37e"
+    elif key in ("balanced_price", "sth_realized_price"):
+        spot = latest.get("price", np.nan)
+        if pd.notna(spot) and spot <= value:
+            return "BOTTOM", "BOTTOM", "#36b37e"
+        if pd.notna(spot) and spot >= value * 1.8:
+            return "TOP", "TOP", "#dc6666"
+
+    return "NEUTRAL", "NEUTRAL", "#718096"
+
+
+def regime_action(score: Any) -> tuple[str,str]:
+    if score is None or pd.isna(score): return "HOLD ZONE","#94a3b8"
+    name,_=regime(score)
+    if name in ("Very Low","Low"): return "BUY ZONE","#36b37e"
+    if name in ("High","Extreme"): return "SELL ZONE","#dc6666"
+    return "HOLD","#e4c45c"
+
+
+def line_chart(data: pd.DataFrame, key: str, title: str, unit: str = "number",
+               overlays: list[tuple[str, str, str]] | None = None, log_y: bool = False):
+    # Keep full daily data for all calculations; downsample only long visual series.
+    chart_data = data.resample("W-SUN").last() if len(data) > 3000 else data
+    fig = go.Figure()
+    if key in chart_data:
+        fig.add_trace(go.Scatter(x=chart_data.index, y=chart_data[key], name=title,
+                                 mode="lines", line=dict(width=2, color="#e6edf3")))
+    for col, label, color in overlays or []:
+        if col in chart_data:
+            fig.add_trace(go.Scatter(x=chart_data.index, y=chart_data[col], name=label,
+                                     mode="lines", line=dict(width=1.5, color=color, dash="dot")))
+    fig.update_layout(
+        template="plotly_dark", height=350, paper_bgcolor="#0b1220",
+        plot_bgcolor="#0b1220", margin=dict(l=12, r=12, t=42, b=12),
+        hovermode="x unified", title=title, yaxis_title=unit,
+    )
+    if log_y:
+        fig.update_yaxes(type="log")
+    return fig
+
+
+def fetch_yahoo_ohlcv(start_date: str) -> pd.DataFrame:
+    history = yf.Ticker("BTC-USD").history(period="max", interval="1d", auto_adjust=False)
+    if history.empty:
+        raise ValueError("Yahoo Finance returned no BTC-USD OHLCV history")
+    history.index = pd.to_datetime(history.index,utc=True).tz_localize(None).normalize()
+    frame = history.rename(columns={"Open":"open","High":"high","Low":"low","Close":"price","Volume":"volume"})
+    frame = frame[[c for c in ("open","high","low","price","volume") if c in frame.columns]]
+    frame = frame.apply(pd.to_numeric,errors="coerce")
+    return frame.loc[frame.index >= pd.Timestamp(start_date)].dropna(subset=["price"])
+
+
+def fetch_btc_24h_change() -> tuple[float | None, float | None]:
+    """Return latest hourly BTC quote and percentage change versus ~24h ago."""
+    try:
+        hist = yf.Ticker("BTC-USD").history(period="3d", interval="1h", auto_adjust=False)
+        if hist.empty or "Close" not in hist:
+            return None, None
+        close = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+        idx = pd.to_datetime(close.index, utc=True)
+        close.index = idx
+        now = pd.Timestamp.now(tz="UTC")
+        target = now - pd.Timedelta(hours=24)
+        prior = close.loc[close.index <= target]
+        if prior.empty:
+            return float(close.iloc[-1]), None
+        latest_value = float(close.iloc[-1])
+        prior_value = float(prior.iloc[-1])
+        change = (latest_value / prior_value - 1) * 100 if prior_value > 0 else None
+        return latest_value, change
+    except Exception:
+        return None, None
+
+
+def fetch_yahoo_quote_24h(symbol: str, fallback_symbol: str | None = None) -> tuple[float | None, float | None]:
+    """Return latest available quote and change versus the closest observation ~24h earlier."""
+    for ticker_symbol in (symbol, fallback_symbol):
+        if not ticker_symbol:
+            continue
+        try:
+            hist = yf.Ticker(ticker_symbol).history(period="7d", interval="1h", auto_adjust=False)
+            if hist.empty or "Close" not in hist:
+                continue
+            close = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+            if len(close) < 2:
+                continue
+            idx = pd.to_datetime(close.index, utc=True)
+            close.index = idx
+            latest_time = close.index[-1]
+            target = latest_time - pd.Timedelta(hours=24)
+            # Exchange-traded assets may not have a candle at the exact 24h mark.
+            distances = np.abs((close.index - target).total_seconds())
+            nearest_pos = int(np.argmin(distances))
+            if distances[nearest_pos] > 6 * 3600:
+                # A daily close fallback is more useful across weekends/holidays.
+                daily = yf.Ticker(ticker_symbol).history(period="10d", interval="1d", auto_adjust=False)
+                daily_close = pd.to_numeric(daily.get("Close", pd.Series(dtype=float)), errors="coerce").dropna()
+                if len(daily_close) >= 2:
+                    old_value, latest_value = float(daily_close.iloc[-2]), float(daily_close.iloc[-1])
+                    return latest_value, (latest_value / old_value - 1) * 100 if old_value > 0 else None
+                continue
+            latest_value = float(close.iloc[-1])
+            prior_value = float(close.iloc[nearest_pos])
+            change = (latest_value / prior_value - 1) * 100 if prior_value > 0 else None
+            return latest_value, change
+        except Exception:
+            continue
+    return None, None
+
+
+def fetch_strategy_mnav() -> tuple[float | None, str]:
+    """Read Strategy's published mNAV; never approximate it from stale fields.
+
+    Current definition: MSTR Class A share price divided by Net BTC Per Share ($),
+    after specified senior claims and USD Assets. Accept only an explicitly
+    published mNAV value from Strategy, not a market-cap/reserve proxy.
+    """
+    from html import unescape
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json,text/html,application/xhtml+xml,text/plain,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    def _valid(raw):
+        try:
+            value = float(str(raw).replace(",", "").replace("$", "").replace("x", "").strip())
+            return value if np.isfinite(value) and 0.05 <= value <= 20 else None
+        except Exception:
+            return None
+
+    def _find_published_mnav(obj):
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if str(key).lower() in {"mnav", "mnavvalue", "publishedmnav", "marketnetassetvalue"}:
+                    if isinstance(value, dict):
+                        for subkey in ("value", "multiple", "current", "latest"):
+                            if subkey in value:
+                                found = _valid(value[subkey])
+                                if found is not None:
+                                    return found
+                    else:
+                        found = _valid(value)
+                        if found is not None:
+                            return found
+            for value in obj.values():
+                found = _find_published_mnav(value)
+                if found is not None:
+                    return found
+        elif isinstance(obj, list):
+            for value in obj:
+                found = _find_published_mnav(value)
+                if found is not None:
+                    return found
+        return None
+
+    for url in (
+        "https://api.strategy.com/btc/mstrKpiData",
+        "https://api.strategy.com/btc/bitcoinKpis",
+    ):
+        try:
+            response = requests.get(url, headers=headers, timeout=15)
+            response.raise_for_status()
+            found = _find_published_mnav(response.json())
+            if found is not None:
+                return found, "Strategy official API · published mNAV"
+        except Exception:
+            pass
+
+    for url in ("https://www.strategy.com/btc", "https://www.strategy.com/"):
+        try:
+            response = requests.get(url, headers=headers, timeout=20)
+            response.raise_for_status()
+            body = unescape(response.text)
+            patterns = (
+                r"""(?i)["'](?:mNAV|mnavValue|publishedMnav|marketNetAssetValue)["']\s*:\s*["']?([0-9]+(?:\.[0-9]+)?)\s*x?""",
+                r"""(?i)\bmNAV\b\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*x\b""",
+                r"""(?i)\bmNAV\b.{0,400}?([0-9]+(?:\.[0-9]+)?)\s*x\b""",
+                r"""(?i)([0-9]+(?:\.[0-9]+)?)\s*x\b.{0,120}?\bmNAV\b""",
+            )
+            for pattern in patterns:
+                match = re.search(pattern, body, flags=re.DOTALL)
+                if match:
+                    found = _valid(match.group(1))
+                    if found is not None:
+                        return found, "Strategy official BTC dashboard · published mNAV"
+        except Exception:
+            continue
+
+    return None, "Strategy official published mNAV unavailable"
+
+
+def fetch_bitcoin_ath() -> tuple[float | None, pd.Timestamp | None, str]:
+    """Fetch BTC all-time intraday high independently of the selected chart range."""
+    try:
+        response = requests.get(
+            "https://api.coingecko.com/api/v3/coins/bitcoin",
+            params={"localization":"false","tickers":"false","market_data":"true",
+                    "community_data":"false","developer_data":"false"},
+            headers={"User-Agent":"Bitcoin-On-Chain-Crystal-Ball/1.3.0"}, timeout=20
+        )
+        response.raise_for_status()
+        market = response.json().get("market_data", {})
+        value = float(market.get("ath", {}).get("usd"))
+        date_value = pd.to_datetime(market.get("ath_date", {}).get("usd"), utc=True, errors="coerce")
+        if np.isfinite(value) and value > 0 and pd.notna(date_value):
+            return value, pd.Timestamp(date_value).tz_localize(None), "CoinGecko · all-time intraday ATH"
+    except Exception:
+        pass
+    try:
+        hist = yf.Ticker("BTC-USD").history(period="max", interval="1d", auto_adjust=False)
+        if not hist.empty and "High" in hist:
+            highs = pd.to_numeric(hist["High"], errors="coerce").dropna()
+            if not highs.empty:
+                value = float(highs.max())
+                return value, pd.Timestamp(highs.idxmax()).tz_localize(None), "Yahoo Finance · maximum daily high"
+    except Exception:
+        pass
+    return None, None, "ATH provider unavailable"
+
+
+def fetch_yahoo_price(start_date: str) -> pd.Series:
+    return fetch_yahoo_ohlcv(start_date)["price"].rename("price")
+
+
+
+def fetch_bgeometrics_series(metric_slug: str, start_date: str) -> pd.Series:
+    """Fetch one public BGeometrics daily metric, accepting common response schemas."""
+    endpoints = [
+        f"https://bitcoin-data.com/api/v1/{metric_slug}",
+        f"https://api.bgeometrics.com/v1/{metric_slug}",
+    ]
+    errors = []
+    headers = {"User-Agent": "Bitcoin-On-Chain-Crystal-Ball/0.6.6"}
+    for url in endpoints:
+        try:
+            response = requests.get(url, headers=headers, timeout=25)
+            response.raise_for_status()
+            payload = response.json()
+            rows = payload if isinstance(payload, list) else payload.get("data", payload.get("result", []))
+            if isinstance(rows, dict):
+                rows = rows.get("data", rows.get("series", rows.get("values", [])))
+            frame = pd.DataFrame(rows)
+            if frame.empty:
+                raise ValueError(f"Empty response: {str(payload)[:120]}")
+            date_col = next((c for c in ("d","date","time","timestamp","unixTs","datetime") if c in frame.columns), None)
+            value_col = next((c for c in (
+                metric_slug, metric_slug.replace("_",""), f"{metric_slug}_usd",
+                "balanced_price","transferred_price","transfer_price","price","value","usd","v"
+            ) if c in frame.columns), None)
+            if date_col is None or value_col is None:
+                numeric = [c for c in frame.columns if c != date_col and pd.api.types.is_numeric_dtype(frame[c])]
+                if value_col is None and len(numeric) == 1:
+                    value_col = numeric[0]
+                if date_col is None or value_col is None:
+                    raise ValueError(f"Unexpected fields: {list(frame.columns)}")
+            if date_col in ("timestamp","unixTs") and pd.api.types.is_numeric_dtype(frame[date_col]):
+                idx = pd.to_datetime(frame[date_col], unit="s", errors="coerce", utc=True).dt.tz_localize(None).normalize()
+            else:
+                idx = pd.to_datetime(frame[date_col], errors="coerce", utc=True).dt.tz_localize(None).normalize()
+            values = pd.to_numeric(frame[value_col], errors="coerce")
+            series = pd.Series(values.to_numpy(), index=idx, name=metric_slug).dropna()
+            series = series[~series.index.isna()].sort_index()
+            series = series[~series.index.duplicated(keep="last")]
+            series = series.loc[series.index >= pd.Timestamp(start_date)]
+            if series.empty:
+                raise ValueError("No observations in selected date range")
+            return series
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+    raise ValueError(" | ".join(errors))
+
+
+
+
+def _parse_usd_display(text: Any) -> float | None:
+    """Parse CoinSentry display values such as '$34,014' or '$34.0k'."""
+    if text is None:
+        return None
+    raw = str(text).strip().lower().replace(",", "").replace("$", "").replace("usd", "").strip()
+    match = re.search(r"(-?\d+(?:\.\d+)?)\s*([kmb]?)", raw)
+    if not match:
+        return None
+    number = float(match.group(1))
+    suffix = match.group(2)
+    return number * {"": 1, "k": 1_000, "m": 1_000_000, "b": 1_000_000_000}[suffix]
+
+
+
+def fetch_balanced_price(start_date: str, realized_frame: pd.DataFrame) -> tuple[pd.Series, str]:
+    """Convert CoinSentry's documented BTC/Balance ratio into a USD Balanced Price."""
+    url = "https://coinsentry.app/api/v1/indicators/balanced-price.json"
+    response = requests.get(url, timeout=20, headers={"User-Agent":"Bitcoin-On-Chain/0.5.3"})
+    response.raise_for_status()
+    payload = response.json()
+    if isinstance(payload, list):
+        payload = next((item for item in payload if isinstance(item,dict) and item.get("code")=="balanced-price"),
+                       payload[0] if payload else {})
+    if not isinstance(payload, dict):
+        raise ValueError(f"Unexpected CoinSentry JSON schema: {type(payload).__name__}")
+    try:
+        ratio = float(payload.get("value"))
+    except (TypeError, ValueError):
+        ratio = _parse_usd_display(payload.get("display"))
+    if ratio is None or not np.isfinite(ratio) or ratio <= 0.05 or ratio >= 20:
+        raise ValueError(f"CoinSentry returned an invalid BTC/Balanced-Price ratio: {payload}")
+    date_text = payload.get("date")
+    if not date_text:
+        raise ValueError(f"CoinSentry response has no date: {payload}")
+    ratio_date = pd.to_datetime(date_text, errors="coerce")
+    if pd.isna(ratio_date):
+        raise ValueError(f"Invalid Balanced Price ratio date: {date_text}")
+    ratio_date = ratio_date.normalize()
+    if "price" not in realized_frame or realized_frame["price"].dropna().empty:
+        raise ValueError("BTC daily close is unavailable to convert the CoinSentry ratio into USD.")
+    prices = realized_frame["price"].dropna().sort_index()
+    eligible = prices.loc[prices.index.normalize() <= ratio_date]
+    if eligible.empty:
+        raise ValueError(f"No BTC close is available on or before {date_text}.")
+    btc_close = float(eligible.iloc[-1])
+    balanced_usd = btc_close / ratio
+    # CoinSentry notes that the ratio for a close uses the preceding day's on-chain level.
+    level_date = ratio_date - pd.Timedelta(days=1)
+    series = pd.Series([balanced_usd], index=[level_date], name="balanced_price")
+    return series, f"CoinSentry ratio {ratio:.4f}× converted using BTC close ${btc_close:,.0f} · ratio date {date_text}"
+
+
+def fetch_btc_marketcap_and_rank() -> dict[str, Any]:
+    """BTC market cap with CoinGecko primary, CoinPaprika fallback, and global mixed-asset rank."""
+    result = {
+        "market_cap": None, "crypto_rank": None, "global_rank": None,
+        "global_rank_source": None, "market_cap_source": None, "as_of": None,
+    }
+    provider_errors = []
+    try:
+        response = requests.get(
+            "https://api.coingecko.com/api/v3/coins/markets",
+            params={"vs_currency": "usd", "ids": "bitcoin"},
+            timeout=12,
+            headers={"User-Agent": "Bitcoin-On-Chain-Crystal-Ball/1.2.0"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list) or not payload:
+            raise ValueError("CoinGecko returned an empty or unexpected response")
+        row = payload[0]
+        market_cap = pd.to_numeric(row.get("market_cap"), errors="coerce")
+        if pd.isna(market_cap) or float(market_cap) <= 0:
+            raise ValueError("CoinGecko response did not contain a valid market_cap")
+        result.update(
+            market_cap=float(market_cap),
+            crypto_rank=int(row["market_cap_rank"]) if row.get("market_cap_rank") else None,
+            market_cap_source="CoinGecko",
+            as_of=pd.Timestamp.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+        )
+    except Exception as exc:
+        provider_errors.append(f"CoinGecko: {exc}")
+
+    if result["market_cap"] is None:
+        try:
+            response = requests.get(
+                "https://api.coinpaprika.com/v1/tickers/btc-bitcoin",
+                params={"quotes": "USD"},
+                timeout=12,
+                headers={"User-Agent": "Bitcoin-On-Chain-Crystal-Ball/1.2.0"},
+            )
+            response.raise_for_status()
+            payload = response.json()
+            quote = payload.get("quotes", {}).get("USD", {})
+            market_cap = pd.to_numeric(quote.get("market_cap"), errors="coerce")
+            if pd.isna(market_cap) or float(market_cap) <= 0:
+                raise ValueError("CoinPaprika response did not contain a valid USD market_cap")
+            result.update(
+                market_cap=float(market_cap),
+                crypto_rank=int(payload["rank"]) if payload.get("rank") else None,
+                market_cap_source="CoinPaprika (fallback)",
+                as_of=payload.get("last_updated") or pd.Timestamp.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+            )
+        except Exception as exc:
+            provider_errors.append(f"CoinPaprika fallback: {exc}")
+
+    if provider_errors:
+        result["market_cap_error"] = " | ".join(provider_errors)
+
+    try:
+        from html.parser import HTMLParser
+        class TableRowParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.in_tr = False
+                self.in_cell = False
+                self.rows = []
+                self.current = []
+                self.cell_text = ""
+            def handle_starttag(self, tag, attrs):
+                if tag == "tr":
+                    self.in_tr, self.current = True, []
+                elif self.in_tr and tag in ("td", "th"):
+                    self.in_cell, self.cell_text = True, ""
+            def handle_data(self, data):
+                if self.in_tr and self.in_cell:
+                    self.cell_text += data
+            def handle_endtag(self, tag):
+                if tag in ("td", "th") and self.in_cell:
+                    self.current.append(self.cell_text.strip())
+                    self.in_cell = False
+                elif tag == "tr" and self.in_tr:
+                    self.rows.append(self.current)
+                    self.in_tr = False
+
+        response = requests.get(
+            "https://companiesmarketcap.com/assets-by-market-cap/",
+            timeout=18,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; BitcoinOnChainDashboard/1.2.0)"},
+        )
+        response.raise_for_status()
+        parser = TableRowParser()
+        parser.feed(response.text)
+        for cells in parser.rows:
+            row_text = " ".join(cells)
+            if re.search(r"\bBitcoin\b", row_text, re.I) or re.search(r"\bBTC\b", row_text):
+                match = re.match(r"\s*#?\s*(\d{1,5})\b", cells[0] if cells else "")
+                rank_text = match.group(1) if match else None
+                if not rank_text:
+                    prefix = re.split(r"Bitcoin", row_text, maxsplit=1, flags=re.I)[0]
+                    nums = re.findall(r"(?<![A-Za-z])(\d{1,5})(?![A-Za-z])", prefix)
+                    rank_text = nums[-1] if nums else None
+                if rank_text:
+                    rank = int(rank_text)
+                    if 1 <= rank <= 50000:
+                        result["global_rank"] = rank
+                        result["global_rank_source"] = "CompaniesMarketCap · all asset classes"
+                        break
+        if result["global_rank"] is None:
+            result["global_rank_error"] = "Bitcoin row not found in provider table"
+    except Exception as exc:
+        result["global_rank_error"] = str(exc)
+    return result
+
+
+def fetch_live_spot() -> tuple[float | None, str]:
+    """Intraday spot snapshot for the headline price; technical history remains daily."""
+    try:
+        hist = yf.Ticker("BTC-USD").history(period="1d", interval="5m", auto_adjust=False)
+        if hist.empty or "Close" not in hist:
+            return None, "Daily close fallback"
+        value = float(pd.to_numeric(hist["Close"], errors="coerce").dropna().iloc[-1])
+        return value, "Yahoo Finance · 5-minute snapshot"
+    except Exception:
+        return None, "Daily close fallback"
+
+
+def price_projection(data: pd.DataFrame, score: pd.Series, direction: str,
+                     horizon_weeks: int, current_price: float,
+                     liquidity_anchor: dict[str, float] | None = None) -> dict[str, Any]:
+    """Score-conditioned forward-extreme range, optionally reconciled with the 3M liquidity pool."""
+    weekly_price = data["price"].dropna().resample("W-SUN").last().dropna()
+    weekly_score = score.reindex(weekly_price.index, method="ffill")
+    if len(weekly_price) < 180 or weekly_score.dropna().empty or not np.isfinite(current_price):
+        return {"low":None,"mid":None,"high":None,"n":0,"horizon":horizon_weeks,
+                "adjustment":"insufficient history"}
+    prices = weekly_price.to_numpy(dtype=float)
+    scores = weekly_score.to_numpy(dtype=float)
+    outcomes, analogue_scores = [], []
+    # Only fully observed forward windows are included (no look-ahead leakage).
+    for i in range(len(prices)-horizon_weeks):
+        if not np.isfinite(prices[i]) or prices[i] <= 0 or not np.isfinite(scores[i]):
+            continue
+        future = prices[i+1:i+horizon_weeks+1]
+        if len(future) != horizon_weeks or not np.isfinite(future).any():
+            continue
+        extreme = np.nanmin(future) if direction == "bottom" else np.nanmax(future)
+        ratio = float(extreme / prices[i])
+        if 0.15 < ratio < 4.0:
+            outcomes.append(ratio)
+            analogue_scores.append(scores[i])
+    if len(outcomes) < 30:
+        return {"low":None,"mid":None,"high":None,"n":len(outcomes),"horizon":horizon_weeks,
+                "adjustment":"insufficient analogues"}
+    current_score = float(score.dropna().iloc[-1]) if score.notna().any() else np.nan
+    arr = np.asarray(outcomes, dtype=float)
+    sc = np.asarray(analogue_scores, dtype=float)
+    if np.isfinite(current_score):
+        distance = np.abs(sc-current_score)
+        mask = distance <= 12
+        if mask.sum() < 25:
+            mask = distance <= 22
+        if mask.sum() >= 25:
+            arr = arr[mask]
+        else:
+            arr = arr[np.argsort(distance)[:min(80,len(arr))]]
+    if len(arr) < 20:
+        return {"low":None,"mid":None,"high":None,"n":len(arr),"horizon":horizon_weeks,
+                "adjustment":"insufficient score-matched analogues"}
+
+    # Central 30th–70th percentile band of forward extremes, conditioned on similar scores.
+    q30, q50, q70 = np.quantile(arr, [0.30,0.50,0.70])
+    low, mid, high = (float(current_price*q30), float(current_price*q50),
+                      float(current_price*q70))
+    adjustment = "score-conditioned historical range"
+
+    # A six-month cycle-bottom range should not sit entirely above the lower edge
+    # of the three-month liquidity pool. Use the same spot-price basis and preserve
+    # the ordering of the interval; do not silently substitute one forecast for another.
+    if direction == "bottom" and liquidity_anchor:
+        pool_low = liquidity_anchor.get("lower")
+        pool_mid = liquidity_anchor.get("mid")
+        if pool_low is not None and np.isfinite(pool_low) and pool_low > 0:
+            low = min(low, float(pool_low))
+            adjustment = "reconciled with 3-month liquidity-pool lower edge"
+        if pool_mid is not None and np.isfinite(pool_mid) and pool_mid > 0:
+            mid = min(mid, float(pool_mid))
+        mid = max(mid, low)
+        high = max(high, mid)
+
+    return {"low":low,"mid":mid,"high":high,"n":int(len(arr)),
+            "horizon":horizon_weeks,"adjustment":adjustment}
+
+
+
+def expanded_cycle_scores(data: pd.DataFrame, bottom: pd.Series, top: pd.Series) -> tuple[pd.Series,pd.Series]:
+    b_parts=[bottom.rename("base")]; t_parts=[top.rename("base")]
+    for key in ("rsi_weekly","pi_cycle_ratio","mayer_derived"):
+        if key in data:
+            pct=expanding_percentile(data[key])
+            b_parts.append((100-pct).rename(key)); t_parts.append(pct.rename(key))
+    return (pd.concat(b_parts,axis=1).mean(axis=1,skipna=True).clip(0,100),
+            pd.concat(t_parts,axis=1).mean(axis=1,skipna=True).clip(0,100))
+
+
+
+def historical_event_probability(data: pd.DataFrame, cycle_score: pd.Series, direction: str) -> tuple[float|None,int,float]:
+    """Score-aligned top likelihood proxy; not a calibrated statistical probability."""
+    price = data["price"].dropna().resample("W-SUN").last().dropna()
+    score = cycle_score.reindex(price.index, method="ffill")
+    if score.dropna().empty:
+        return None, 0, np.nan
+    current = float(cycle_score.dropna().iloc[-1])
+    historical = score.dropna().to_numpy(dtype=float)
+    if len(historical) < 40:
+        return None, len(historical), current
+    nearby = int((np.abs(historical-current) <= 10).sum())
+    return float(np.clip(current, 0, 100)), nearby, current
+
+
+def cycle_top_comparison_figure(data: pd.DataFrame):
+    fig=go.Figure()
+    for year in (2011,2013,2017,2021,2025):
+        window=data.loc[f"{year}-01-01":f"{year}-12-31","price"].dropna()
+        if window.empty: continue
+        peak=window.idxmax()
+        around=data.loc[peak-pd.Timedelta(days=365):peak+pd.Timedelta(days=365),"price"].dropna()
+        if around.empty: continue
+        fig.add_trace(go.Scatter(x=(around.index-peak).days,y=around/float(data.loc[peak,"price"])*100,
+                                 mode="lines",name=str(year),line=dict(width=2)))
+    fig.add_vline(x=0,line_dash="dash",line_color="#e6edf3",opacity=.7)
+    fig.add_hline(y=100,line_dash="dot",line_color="#718096",opacity=.5)
+    fig.update_layout(template="plotly_dark",height=420,paper_bgcolor="#0b1220",plot_bgcolor="#0b1220",
+        margin=dict(l=12,r=12,t=30,b=12),xaxis_title="Days relative to yearly cycle peak (0 = peak)",
+        yaxis_title="Indexed price (peak = 100)",hovermode="x unified")
+    return fig
+
+
+def fetch_liquidation_clusters() -> tuple[list[dict],list[dict],str]:
+    url="https://api.blockmetric.io/v1/heatmap/BTC"
+    r=requests.get(url,params={"tf":"15m","hours":24,"cells":"total","clusters":10},
+        headers={"X-Blockmetric-Access":"public","User-Agent":"Bitcoin-On-Chain-Crystal-Ball/0.6.6"},timeout=20)
+    r.raise_for_status()
+    payload=r.json(); d=payload.get("data",{})
+    clusters=d.get("clusters",{}) if isinstance(d,dict) else {}
+    above=clusters.get("above",[]) or []; below=clusters.get("below",[]) or []
+    if not above and not below: raise ValueError("No liquidation clusters in the current snapshot.")
+    return above,below,"Blockmetric · posições DEX acompanhadas · janela keyless de 24h"
+
+
+
+def support_resistance_levels(data: pd.DataFrame, liq_above=None, liq_below=None) -> tuple[pd.DataFrame,pd.DataFrame]:
+    """Build broader liquidity pools from weekly pivots, weekly volume profile and macro anchors."""
+    price=float(data["price"].dropna().iloc[-1])
+    supports=[]; resistances=[]
+    weekly=data.resample("W-SUN").agg({
+        "price":"last",
+        "high":"max" if "high" in data.columns else "last",
+        "low":"min" if "low" in data.columns else "last",
+        "volume":"sum" if "volume" in data.columns else "last",
+    }).dropna(subset=["price"]).tail(156)
+
+    def add(target,label,value,kind,weight=1.0):
+        try: v=float(value)
+        except Exception: return
+        # Wider, cycle-relevant window; avoid levels almost identical to spot.
+        if np.isfinite(v) and v>0 and 0.55 < v/price < 1.65 and abs(v/price-1)>0.008:
+            target.append({"Level":v,"Source":label,"Type":kind,"Weight":weight})
+
+    if len(weekly)>=12:
+        lows=pd.to_numeric(weekly["low"],errors="coerce")
+        highs=pd.to_numeric(weekly["high"],errors="coerce")
+        pivot_lows=lows[lows==lows.rolling(5,center=True,min_periods=5).min()]
+        pivot_highs=highs[highs==highs.rolling(5,center=True,min_periods=5).max()]
+        for v in pivot_lows.tail(20): add(supports,"Weekly swing low",v,"Weekly pivot",2.0)
+        for v in pivot_highs.tail(20): add(resistances,"Weekly swing high",v,"Weekly pivot",2.0)
+
+        # Weekly volume profile over the last 2 years, weighted by weekly traded volume.
+        vol=pd.to_numeric(weekly["volume"],errors="coerce").fillna(0)
+        typical=(weekly["high"]+weekly["low"]+weekly["price"])/3
+        mask=typical.notna() & vol.gt(0)
+        if mask.sum()>=12:
+            bins=np.linspace(float(typical[mask].min()),float(typical[mask].max()),32)
+            bucket=np.clip(np.digitize(typical[mask],bins)-1,0,len(bins)-2)
+            profile=pd.Series(vol[mask].to_numpy()).groupby(bucket).sum().sort_values(ascending=False).head(12)
+            for idx,_ in profile.items():
+                level=(bins[int(idx)]+bins[int(idx)+1])/2
+                add(supports if level<price else resistances,"2Y weekly volume profile","%.0f"%level,"Weekly HVN",2.5)
+
+    # Weekly moving averages and on-chain cost-basis levels are macro confluence anchors.
+    for key,label in [
+        ("ma_200w","200W SMA"),("realized_price","Network Realized Price"),
+        ("sth_realized_price","STH Realized Price"),("balanced_price","Balanced Price"),
+        ("bmsb_sma20w","20W SMA"),("bmsb_ema21w","21W EMA")
+    ]:
+        if key in data and data[key].notna().any():
+            val=float(data[key].dropna().iloc[-1])
+            add(supports if val<price else resistances,label,val,"Weekly / on-chain anchor",2.0)
+
+    def group(rows):
+        if not rows: return pd.DataFrame(columns=["Price","Confluence","Sources"])
+        frame=pd.DataFrame(rows).sort_values("Level")
+        # Merge nearby observations into 1.25% price zones rather than printing many adjacent lines.
+        groups=[]
+        for _,row in frame.iterrows():
+            if not groups or abs(row["Level"]-groups[-1]["center"])/groups[-1]["center"]>0.0125:
+                groups.append({"levels":[row],"center":float(row["Level"])})
+            else:
+                groups[-1]["levels"].append(row)
+                groups[-1]["center"]=float(np.average(
+                    [x["Level"] for x in groups[-1]["levels"]],
+                    weights=[x["Weight"] for x in groups[-1]["levels"]]))
+        result=[]
+        for group_ in groups:
+            rows_=group_["levels"]
+            result.append({
+                "Price":group_["center"],
+                "Confluence":sum(x["Weight"] for x in rows_),
+                "Sources":", ".join(dict.fromkeys(x["Source"] for x in rows_)),
+            })
+        return pd.DataFrame(result)
+
+    sup=group(supports); res=group(resistances)
+    sup=sup[sup.Price<price].sort_values("Price",ascending=False).head(6)
+    res=res[res.Price>price].sort_values("Price").head(6)
+    return sup,res
+
+
+
+def forward_liquidity_ranges(data: pd.DataFrame, current_price: float) -> pd.DataFrame:
+    """Historical weekly forward ranges plus observed probability of staying inside the range."""
+    weekly = data["price"].dropna().resample("W-SUN").last().dropna()
+    cols = ["Horizon","Lower pool","Midpoint","Upper pool","Chance in range"]
+    if len(weekly) < 80 or not np.isfinite(current_price) or current_price <= 0:
+        return pd.DataFrame(columns=cols)
+    logret = np.log(weekly).diff()
+    vol = logret.rolling(13, min_periods=8).std() * np.sqrt(52)
+    current_vol = float(vol.dropna().iloc[-1]) if vol.notna().any() else np.nan
+    vals, vv = weekly.to_numpy(dtype=float), vol.to_numpy(dtype=float)
+    rows = []
+    for weeks, label in [(4,"Next 1 month"),(8,"Next 2 months"),(13,"Next 3 months")]:
+        lows, highs, vols = [], [], []
+        for i in range(12, len(vals)-weeks):
+            window = vals[i+1:i+weeks+1]
+            if len(window) != weeks or not np.isfinite(window).all() or vals[i] <= 0 or not np.isfinite(vv[i]):
+                continue
+            lows.append(float(np.min(window)/vals[i]))
+            highs.append(float(np.max(window)/vals[i]))
+            vols.append(float(vv[i]))
+        if len(lows) < 20:
+            rows.append({"Horizon":label,"Lower pool":np.nan,"Midpoint":np.nan,
+                         "Upper pool":np.nan,"Chance in range":np.nan})
+            continue
+        lo, hi, hv = np.asarray(lows), np.asarray(highs), np.asarray(vols)
+        selected = np.ones(len(lo), dtype=bool)
+        if np.isfinite(current_vol):
+            distance = np.abs(hv-current_vol)
+            selected = distance <= np.nanquantile(distance, 0.55)
+        if selected.sum() < 15:
+            selected = np.ones(len(lo), dtype=bool)
+        lower_ratio = float(np.quantile(lo[selected], 0.20))
+        upper_ratio = float(np.quantile(hi[selected], 0.80))
+        lower, upper = current_price*lower_ratio, current_price*upper_ratio
+        midpoint = (lower+upper)/2
+        stays_inside = (lo[selected] >= lower_ratio) & (hi[selected] <= upper_ratio)
+        chance = float(stays_inside.mean()*100)
+        rows.append({"Horizon":label,"Lower pool":lower,"Midpoint":midpoint,
+                     "Upper pool":upper,"Chance in range":chance})
+    return pd.DataFrame(rows)
+
+
+
+def historical_bottom_probability(data: pd.DataFrame, bottom_score: pd.Series) -> tuple[float | None, int, float]:
+    """Score-aligned bottom likelihood proxy; historical observations are context only."""
+    price = data["price"].dropna().resample("W-SUN").last().dropna()
+    score = bottom_score.reindex(price.index, method="ffill")
+    current = float(bottom_score.dropna().iloc[-1]) if bottom_score.notna().any() else np.nan
+    if not np.isfinite(current):
+        return None, 0, np.nan
+    valid = score.dropna().to_numpy(dtype=float)
+    if len(valid) < 40:
+        return None, len(valid), current
+    nearby = int((np.abs(valid-current) <= 10).sum())
+    return float(np.clip(current, 0, 100)), nearby, current
+
+
+def cycle_comparison_figure(data: pd.DataFrame):
+    anchors = [
+        ("2011", pd.Timestamp("2011-11-18")),
+        ("2015", pd.Timestamp("2015-01-14")),
+        ("2018", pd.Timestamp("2018-12-15")),
+        ("2020", pd.Timestamp("2020-03-13")),
+        ("2022", pd.Timestamp("2022-11-21")),
+    ]
+    fig = go.Figure()
+    for label, anchor in anchors:
+        if data.index.min() > anchor or data.index.max() < anchor:
+            continue
+        window = data.loc[anchor-pd.Timedelta(days=365):anchor+pd.Timedelta(days=365), "price"].dropna()
+        if anchor not in window.index:
+            if window.empty:
+                continue
+            nearest = window.index.get_indexer([anchor], method="nearest")[0]
+            anchor_actual = window.index[nearest]
+        else:
+            anchor_actual = anchor
+        if anchor_actual not in window.index or window.loc[anchor_actual] <= 0:
+            continue
+        relative_days = (window.index-anchor_actual).days
+        normalized = window / float(window.loc[anchor_actual]) * 100
+        fig.add_trace(go.Scatter(x=relative_days,y=normalized,mode="lines",name=label,line=dict(width=2)))
+    fig.add_vline(x=0,line_dash="dash",line_color="#e6edf3",opacity=.7)
+    fig.add_hline(y=100,line_dash="dot",line_color="#718096",opacity=.5)
+    fig.update_layout(template="plotly_dark",height=420,paper_bgcolor="#0b1220",plot_bgcolor="#0b1220",
+                      margin=dict(l=12,r=12,t=30,b=12),xaxis_title="Days relative to bottom (0 = bottom)",
+                      yaxis_title="Indexed price (bottom = 100)",hovermode="x unified")
+    return fig
+
+
+# Persistent score history (local SQLite file beside app.py).
+# Captures observations while the app is running; it does not fabricate earlier history.
+SCORE_HISTORY_DB = Path(__file__).resolve().parents[2] / "bitcoin_onchain_score_history.sqlite3"
+
+
+def record_and_read_score_history(bottom_score: Any, top_score: Any, risk_score: Any) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    values = {
+        "bottom": float(bottom_score) if pd.notna(bottom_score) else None,
+        "top": float(top_score) if pd.notna(top_score) else None,
+        "risk": float(risk_score) if pd.notna(risk_score) else None,
+    }
+    result: dict[str, Any] = {"bottom_year": None, "top_year": None,
+                              "risk_min": None, "risk_max": None,
+                              "first_seen": None}
+    try:
+        with sqlite3.connect(SCORE_HISTORY_DB, timeout=10) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS score_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    observed_at TEXT NOT NULL,
+                    bottom REAL,
+                    top REAL,
+                    risk REAL
+                )
+            """)
+            # One-time compatible migration: historical risk values were stored 0–100.
+            conn.execute("UPDATE score_snapshots SET risk = risk / 100.0 WHERE risk > 1")
+            last = conn.execute(
+                "SELECT observed_at, bottom, top, risk FROM score_snapshots ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+
+            should_insert = last is None
+            if last is not None:
+                try:
+                    last_time = datetime.fromisoformat(last[0])
+                    elapsed = (now - last_time).total_seconds()
+                except Exception:
+                    elapsed = 999999
+                # Save at most once per 5 minutes, but always preserve a newly observed
+                # all-time extreme so a brief spike/dip is not discarded.
+                is_new_extreme = False
+                if values["bottom"] is not None:
+                    old = conn.execute("SELECT MAX(bottom) FROM score_snapshots").fetchone()[0]
+                    is_new_extreme |= old is None or values["bottom"] > old
+                if values["top"] is not None:
+                    old = conn.execute("SELECT MAX(top) FROM score_snapshots").fetchone()[0]
+                    is_new_extreme |= old is None or values["top"] > old
+                if values["risk"] is not None:
+                    lo, hi = conn.execute("SELECT MIN(risk), MAX(risk) FROM score_snapshots").fetchone()
+                    is_new_extreme |= lo is None or values["risk"] < lo or values["risk"] > hi
+                should_insert = elapsed >= 300 or is_new_extreme
+
+            if should_insert and any(v is not None for v in values.values()):
+                conn.execute(
+                    "INSERT INTO score_snapshots (observed_at, bottom, top, risk) VALUES (?, ?, ?, ?)",
+                    (now.isoformat(timespec="seconds"), values["bottom"], values["top"], values["risk"])
+                )
+
+            year_start = datetime(now.year, 1, 1, tzinfo=timezone.utc).isoformat()
+            year_end = datetime(now.year + 1, 1, 1, tzinfo=timezone.utc).isoformat()
+            bottom_row = conn.execute("""
+                SELECT bottom, observed_at FROM score_snapshots
+                WHERE observed_at >= ? AND observed_at < ? AND bottom IS NOT NULL
+                ORDER BY bottom DESC, observed_at ASC LIMIT 1
+            """, (year_start, year_end)).fetchone()
+            top_row = conn.execute("""
+                SELECT top, observed_at FROM score_snapshots
+                WHERE observed_at >= ? AND observed_at < ? AND top IS NOT NULL
+                ORDER BY top DESC, observed_at ASC LIMIT 1
+            """, (year_start, year_end)).fetchone()
+            risk_lo = conn.execute("""
+                SELECT risk, observed_at FROM score_snapshots
+                WHERE risk IS NOT NULL ORDER BY risk ASC, observed_at ASC LIMIT 1
+            """).fetchone()
+            risk_hi = conn.execute("""
+                SELECT risk, observed_at FROM score_snapshots
+                WHERE risk IS NOT NULL ORDER BY risk DESC, observed_at ASC LIMIT 1
+            """).fetchone()
+            first = conn.execute("SELECT MIN(observed_at) FROM score_snapshots").fetchone()[0]
+            result.update(bottom_year=bottom_row, top_year=top_row,
+                          risk_min=risk_lo, risk_max=risk_hi, first_seen=first)
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
+
+
+
+def profit_taker_historical_backtest(
+    price_data: pd.DataFrame,
+    risk_history: pd.Series,
+    ladder: list[tuple[float, float]],
+    reserve_pct: float = 10.0,
+    min_episode_days: int = 30,
+) -> pd.DataFrame:
+    """Replay take-profit triggers on completed historical Risk Metric cycles.
+
+    The normalized starting position is 1 BTC. Trigger execution uses the first
+    observed daily close at/above each trigger. Only completed 0.20-to-0.20
+    episodes are included; the current/open episode is excluded.
+    """
+    required = {"price"}
+    if not isinstance(price_data, pd.DataFrame) or not required.issubset(price_data.columns):
+        return pd.DataFrame()
+    if not isinstance(risk_history, pd.Series):
+        return pd.DataFrame()
+    try:
+        px = pd.to_numeric(price_data["price"], errors="coerce").rename("price")
+        rm = pd.to_numeric(risk_history, errors="coerce").rename("risk")
+        frame = pd.concat([px, rm], axis=1, join="inner").dropna().sort_index()
+        frame = frame[(frame["price"] > 0) & frame["risk"].between(0, 1)]
+        if len(frame) < max(400, min_episode_days * 2):
+            return pd.DataFrame()
+
+        above = (frame["risk"].shift(1) < 0.20) & (frame["risk"] >= 0.20)
+        below = (frame["risk"].shift(1) >= 0.20) & (frame["risk"] < 0.20)
+        starts, ends = list(frame.index[above]), list(frame.index[below])
+        rows = []
+        reserve = min(100.0, max(0.0, float(reserve_pct))) / 100.0
+
+        for start_date in starts:
+            end_date = next((d for d in ends if d > start_date), None)
+            if end_date is None:
+                continue
+            episode = frame.loc[start_date:end_date]
+            if len(episode) < min_episode_days:
+                continue
+
+            btc_left = 1.0
+            btc_reserve = reserve
+            proceeds = 0.0
+            btc_sold = 0.0
+            executed = 0
+            for trigger, allocation in ladder:
+                crossings = episode[
+                    (episode["risk"].shift(1) < float(trigger))
+                    & (episode["risk"] >= float(trigger))
+                ]
+                if crossings.empty:
+                    continue
+                execution_price = float(crossings["price"].iloc[0])
+                quantity = (1.0 - reserve) * float(allocation) / 100.0
+                quantity = min(quantity, max(0.0, btc_left - btc_reserve))
+                if quantity <= 0:
+                    continue
+                proceeds += quantity * execution_price
+                btc_left -= quantity
+                btc_sold += quantity
+                executed += 1
+
+            end_price = float(episode["price"].iloc[-1])
+            strategy_value = proceeds + btc_left * end_price
+            hold_value = end_price
+            rows.append({
+                "Episode start": pd.Timestamp(start_date).strftime("%Y-%m-%d"),
+                "Episode end": pd.Timestamp(end_date).strftime("%Y-%m-%d"),
+                "Risk peak": float(episode["risk"].max()),
+                "Tranches executed": int(executed),
+                "BTC sold (per 1 BTC)": float(btc_sold),
+                "BTC remaining": float(btc_left),
+                "Strategy value at end": float(strategy_value),
+                "Buy & hold value": float(hold_value),
+                "Difference vs hold": float(strategy_value - hold_value),
+                "Relative result vs hold": float((strategy_value / hold_value - 1.0) * 100.0) if hold_value > 0 else np.nan,
+            })
+        return pd.DataFrame(rows)
+    except Exception:
+        # Keep a historical analysis issue from breaking the main Cycle Forecast tab.
+        return pd.DataFrame()
+
+
+def bull_base_bear_scenarios(
+    price_data: pd.DataFrame,
+    risk_history: pd.Series,
+    current_risk: float,
+    horizon_days: int = 180,
+    min_samples: int = 12,
+) -> dict[str, Any]:
+    """Empirical forward-return quantiles conditional on historical risk proximity."""
+    unavailable = {"available": False, "reason": "Insufficient aligned BTC price and Risk Metric history."}
+    if not isinstance(price_data, pd.DataFrame) or "price" not in price_data.columns:
+        return unavailable
+    if not isinstance(risk_history, pd.Series) or not np.isfinite(current_risk):
+        return unavailable
+    try:
+        px = pd.to_numeric(price_data["price"], errors="coerce").rename("price")
+        rm = pd.to_numeric(risk_history, errors="coerce").rename("risk")
+        frame = pd.concat([px, rm], axis=1, join="inner").dropna().sort_index()
+        frame = frame[(frame["price"] > 0) & frame["risk"].between(0, 1)]
+        if len(frame) < horizon_days + 180:
+            return unavailable
+
+        # Select the last observation of each calendar month without relying on
+        # pandas-version-specific month-end frequency aliases.
+        monthly = frame.groupby([frame.index.year, frame.index.month], sort=True).tail(1)
+        observations = []
+        for signal_date, observation in monthly.iterrows():
+            end_date = signal_date + pd.Timedelta(days=int(horizon_days))
+            future = frame.loc[(frame.index > signal_date) & (frame.index <= end_date)]
+            if future.empty or (future.index[-1] - signal_date).days < horizon_days * 0.90:
+                continue
+            observations.append({
+                "date": signal_date,
+                "risk": float(observation["risk"]),
+                "price": float(observation["price"]),
+                "return_pct": (float(future["price"].iloc[-1]) / float(observation["price"]) - 1.0) * 100.0,
+            })
+        if not observations:
+            return {"available": False, "reason": "No completed forward windows are available."}
+
+        history = pd.DataFrame(observations)
+        chosen = None
+        tolerance_used = None
+        for tolerance in (0.05, 0.10, 0.15, 0.20):
+            sample = history[(history["risk"] - float(current_risk)).abs() <= tolerance]
+            if len(sample) >= int(min_samples):
+                chosen, tolerance_used = sample, tolerance
+                break
+        if chosen is None:
+            available_n = int(((history["risk"] - float(current_risk)).abs() <= 0.20).sum())
+            return {
+                "available": False,
+                "reason": f"Only {available_n} comparable observations within ±0.20; at least {min_samples} are required.",
+            }
+
+        returns = chosen["return_pct"].to_numpy(dtype=float)
+        q20, q50, q80 = np.quantile(returns, [0.20, 0.50, 0.80])
+        return {
+            "available": True,
+            "n": int(len(returns)),
+            "tolerance": float(tolerance_used),
+            "bear_return": float(q20),
+            "base_return": float(q50),
+            "bull_return": float(q80),
+            "prob_loss_25": float((returns <= -25.0).mean() * 100.0),
+            "prob_gain_30": float((returns >= 30.0).mean() * 100.0),
+            "sample_start": pd.Timestamp(chosen["date"].min()).strftime("%Y-%m-%d"),
+            "sample_end": pd.Timestamp(chosen["date"].max()).strftime("%Y-%m-%d"),
+            "horizon_days": int(horizon_days),
+        }
+    except Exception as exc:
+        return {"available": False, "reason": f"Historical scenario calculation unavailable: {exc}"}
+
+def historical_risk_price_reference(
+    price_data: pd.DataFrame,
+    risk_history: pd.Series,
+    target_levels: list[float],
+    lookback_days: int = 365,
+    min_episodes: int = 2,
+) -> pd.DataFrame:
+    """Estimate trigger prices from historical cycle-relative price multiples.
+
+    For each upward crossing of a Risk Metric threshold, measure BTC price
+    relative to the trailing 365-day low at that date. The current-cycle
+    reference is the current trailing 365-day low multiplied by the historical
+    median ratio. No extrapolation beyond observed historical episodes is used.
+    """
+    if "price" not in price_data.columns or risk_history is None:
+        return pd.DataFrame(columns=["Risk Metric trigger", "Estimated BTC price", "Historical range", "Episodes"])
+    frame = pd.concat(
+        [
+            pd.to_numeric(price_data["price"], errors="coerce").rename("price"),
+            pd.to_numeric(risk_history, errors="coerce").rename("risk"),
+        ],
+        axis=1,
+    ).dropna().sort_index()
+    frame = frame[(frame["price"] > 0) & (frame["risk"] >= 0) & (frame["risk"] <= 1)]
+    if len(frame) < 180:
+        return pd.DataFrame(columns=["Risk Metric trigger", "Estimated BTC price", "Historical range", "Episodes"])
+
+    current_date = frame.index.max()
+    current_window = frame.loc[frame.index >= current_date - pd.Timedelta(days=lookback_days)]
+    if current_window.empty:
+        return pd.DataFrame(columns=["Risk Metric trigger", "Estimated BTC price", "Historical range", "Episodes"])
+    current_cycle_low = float(current_window["price"].min())
+    if not np.isfinite(current_cycle_low) or current_cycle_low <= 0:
+        return pd.DataFrame(columns=["Risk Metric trigger", "Estimated BTC price", "Historical range", "Episodes"])
+
+    rows = []
+    for level in sorted(set(float(x) for x in target_levels if 0 < float(x) < 1)):
+        prior = frame["risk"].shift(1)
+        crossing_dates = frame.index[(prior < level) & (frame["risk"] >= level)]
+        ratios = []
+        last_event = None
+        for date in crossing_dates:
+            # Avoid counting noisy recrossings as independent cycle episodes.
+            if last_event is not None and (date - last_event).days < 180:
+                continue
+            hist_window = frame.loc[
+                (frame.index <= date) &
+                (frame.index >= date - pd.Timedelta(days=lookback_days)),
+                "price",
+            ]
+            if len(hist_window) < 90:
+                continue
+            cycle_low = float(hist_window.min())
+            event_price = float(frame.loc[date, "price"])
+            if cycle_low > 0 and event_price > 0:
+                ratios.append(event_price / cycle_low)
+                last_event = date
+
+        if len(ratios) >= min_episodes:
+            q25, median, q75 = np.quantile(ratios, [0.25, 0.50, 0.75])
+            estimate = current_cycle_low * float(median)
+            low = current_cycle_low * float(q25)
+            high = current_cycle_low * float(q75)
+            price_range = f"${low:,.0f}–${high:,.0f}"
+        else:
+            estimate = np.nan
+            price_range = "N/E · insufficient historical episodes"
+        rows.append({
+            "Risk Metric trigger": level,
+            "Estimated BTC price": estimate,
+            "Historical range": price_range,
+            "Episodes": len(ratios),
+        })
+    return pd.DataFrame(rows)
+
+
+def risk_price_sensitivity(data: pd.DataFrame, current_price: float, current_risk: float, target_levels: list[float] | None = None, return_crossings: bool = False) -> pd.DataFrame:
+    """Estimate price sensitivity using the same weighted percentile model.
+
+    Price-linked inputs are repriced while non-recomputable on-chain observations
+    remain fixed. Unobserved ends of a region are reported as open-ended, never
+    as the arbitrary edge of the numerical search grid.
+    """
+    candidates = {"mvrv_z":25,"mvrv":15,"supply_profit":20,"puell":15,
+                  "mayer_derived":10,"price_vs_200w":15,"price_vs_lth_realized":10}
+    available = {k:w for k,w in candidates.items() if k in data and data[k].notna().sum() >= 180}
+    if len(available) < 2 or not np.isfinite(current_price) or current_price <= 0 or not np.isfinite(current_risk):
+        return pd.DataFrame(columns=["Region","Risk band","Estimated BTC price range"])
+    hist = data.dropna(subset=["price"]).copy()
+    base = hist.iloc[-1]
+    hist_price = float(base["price"])
+    if hist_price <= 0:
+        return pd.DataFrame()
+    refs = {k: pd.to_numeric(hist[k],errors="coerce").dropna().to_numpy(float) for k in available}
+    refs = {k:v[np.isfinite(v)] for k,v in refs.items() if len(v)>=180}
+    available = {k:w for k,w in available.items() if k in refs}
+    if not available:
+        return pd.DataFrame()
+    supply_fit = None
+    if "supply_profit" in refs:
+        z=hist[["price","supply_profit"]].apply(pd.to_numeric,errors="coerce").dropna()
+        z=z[(z.price>0)&(z.supply_profit>=0)&(z.supply_profit<=100)]
+        if len(z)>=180:
+            supply_fit=np.polyfit(np.log(z.price.to_numpy()),z.supply_profit.to_numpy(),1)
+    for extra in ("fair_value_ratio", "fear_greed"):
+        if extra in hist:
+            arr=pd.to_numeric(hist[extra],errors="coerce").dropna().to_numpy(float)
+            if len(arr)>=180:
+                refs[extra]=arr
+    mvrv_z_std=float(np.nanstd(refs["mvrv_z"])) if "mvrv_z" in refs else 0.0
+
+    def projected_score(price):
+        ratio=price/current_price
+        vals={}
+        for k in available:
+            cur=float(base[k]) if pd.notna(base.get(k)) else np.nan
+            if not np.isfinite(cur):
+                continue
+            if k in ("mvrv","puell"):
+                val=cur*ratio
+            elif k=="mvrv_z":
+                val=cur+(ratio-1)*max(abs(cur),mvrv_z_std*0.35)
+            elif k=="supply_profit":
+                val=float(np.polyval(supply_fit,np.log(price))) if supply_fit is not None else cur
+                val=float(np.clip(val,0,100))
+            else:
+                val=cur*ratio
+            vals[k]=float(np.mean(refs[k] <= val)*100)
+        if len(vals)<2:
+            return np.nan
+        weight_sum=sum(available[k] for k in vals)
+        top=sum(vals[k]*available[k] for k in vals)/weight_sum
+        bottom=sum((100-vals[k])*available[k] for k in vals)/weight_sum
+        baseline=(top*.75+(100-bottom)*.25)/100
+        if "fear_greed" in refs and pd.notna(base.get("fear_greed")):
+            fng_pct=float(np.mean(refs["fear_greed"] <= float(base["fear_greed"])))
+            baseline=baseline*.85+fng_pct*.15
+        if "fair_value_ratio" in refs and pd.notna(base.get("fair_value_ratio")):
+            projected_fv_ratio=float(base["fair_value_ratio"])*ratio
+            fv_pct=float(np.mean(refs["fair_value_ratio"] <= projected_fv_ratio))
+            baseline=baseline*.85+fv_pct*.15
+        return float(np.clip(baseline,0,1))
+
+    # Wide search is for locating actual crossings, not for defining reported prices.
+    grid=np.geomspace(max(100.0,current_price*.03),current_price*15.0,4001)
+    scores=np.array([projected_score(x) for x in grid])
+    if not np.isfinite(scores).any():
+        return pd.DataFrame()
+    levels=sorted(set(float(x) for x in (target_levels if target_levels is not None else [.2,.4,.6,.8]) if 0 < float(x) < 1))
+    if not levels:
+        return pd.DataFrame()
+    def crossing(level):
+        d=scores-level
+        ix=np.where(np.isfinite(d[:-1]) & np.isfinite(d[1:]) & (d[:-1]*d[1:]<=0))[0]
+        if not len(ix):
+            return None
+        j=ix[np.argmin(np.abs(np.log(grid[ix]/current_price)))]
+        x1,x2=grid[j],grid[j+1]
+        y1,y2=scores[j],scores[j+1]
+        return float(x1+(level-y1)*(x2-x1)/(y2-y1)) if y2!=y1 else float((x1+x2)/2)
+
+    crossings={level:crossing(level) for level in levels}
+    if return_crossings:
+        return pd.DataFrame([
+            {"Risk Metric trigger": level, "Estimated BTC price": crossings[level]}
+            for level in levels
+        ])
+    rows=[]
+    for i,name in enumerate(["Very Low","Low","Moderate","High","Extreme"]):
+        lower_level = levels[i-1] if i>0 else None
+        upper_level = levels[i] if i<4 else None
+        lo = crossings.get(lower_level) if lower_level is not None else None
+        hi = crossings.get(upper_level) if upper_level is not None else None
+        # Determine open-ended edge from the modeled score at the search limits.
+        if i==0 and hi is not None and scores[0] <= .2:
+            price_range=f"Below ${hi:,.0f}"
+        elif i==4 and lo is not None and scores[-1] >= .8:
+            price_range=f"Above ${lo:,.0f}"
+        elif lo is not None and hi is not None:
+            price_range=f"${min(lo,hi):,.0f} – ${max(lo,hi):,.0f}"
+        else:
+            price_range="Not estimable from available model crossings"
+        rows.append({"Region":name,"Risk band":f"{i*.2:.2f}–{(i+1)*.2:.2f}",
+                     "Estimated BTC price range":price_range})
+    return pd.DataFrame(rows)
+
+
+def current_inclusive_year_high(history_row: Any, current_value: Any) -> tuple[float | None, str]:
+    """Return max(stored calendar-year high, current reading), with an honest timestamp label."""
+    stored_value = float(history_row[0]) if history_row and history_row[0] is not None else None
+    current = float(current_value) if pd.notna(current_value) else None
+    if current is not None and (stored_value is None or current > stored_value):
+        return current, "Current reading"
+    return stored_value, history_date(history_row[1]) if history_row else "No saved observations yet"
+
+
+def history_date(value: str | None) -> str:
+    if not value:
+        return "—"
+    try:
+        return datetime.fromisoformat(value).astimezone().strftime("%d %b %Y")
+    except Exception:
+        return str(value)[:10]
+
+
+
+
+def fetch_next_halving_info() -> dict[str, Any]:
+    """Estimate block 1,050,000 using the observed average block time since block 840,000."""
+    result: dict[str, Any] = {
+        "height": None, "next_height": 1_050_000, "estimated_date": None,
+        "days_to_halving": None, "buy_date": None, "sell_date": None,
+        "days_to_buy": None, "days_to_sell": None, "interval_seconds": 600.0,
+        "source": "Blockstream API"
+    }
+    try:
+        base_url = "https://blockstream.info/api"
+        headers = {"User-Agent": "Bitcoin-On-Chain-Crystal-Ball/1.1.0"}
+        height_response = requests.get(f"{base_url}/blocks/tip/height", headers=headers, timeout=15)
+        height_response.raise_for_status()
+        height = int(height_response.text.strip())
+        if height <= 840_000:
+            raise ValueError("Current block height is not beyond the 2024 halving")
+
+        # Compare the current tip timestamp with the timestamp of block 840,000.
+        # This long-window average is much less noisy than a 144-block snapshot.
+        halving_hash_response = requests.get(f"{base_url}/block-height/840000", headers=headers, timeout=15)
+        halving_hash_response.raise_for_status()
+        tip_hash_response = requests.get(f"{base_url}/block-height/{height}", headers=headers, timeout=15)
+        tip_hash_response.raise_for_status()
+
+        halving_block_response = requests.get(
+            f"{base_url}/block/{halving_hash_response.text.strip()}", headers=headers, timeout=15
+        )
+        halving_block_response.raise_for_status()
+        tip_block_response = requests.get(
+            f"{base_url}/block/{tip_hash_response.text.strip()}", headers=headers, timeout=15
+        )
+        tip_block_response.raise_for_status()
+
+        start_ts = int(halving_block_response.json()["timestamp"])
+        tip_ts = int(tip_block_response.json()["timestamp"])
+        elapsed_blocks = height - 840_000
+        interval = (tip_ts - start_ts) / elapsed_blocks if elapsed_blocks > 0 else 600.0
+        if not np.isfinite(interval) or not 300.0 <= interval <= 1200.0:
+            interval = 600.0
+
+        next_height = 1_050_000
+        remaining_blocks = max(0, next_height - height)
+        eta = datetime.now(timezone.utc) + timedelta(seconds=remaining_blocks * interval)
+        today = datetime.now(timezone.utc).date()
+        buy_date = eta.date() - timedelta(days=500)
+        sell_date = eta.date() + timedelta(days=500)
+        result.update(
+            height=height, next_height=next_height, estimated_date=eta.date(),
+            days_to_halving=(eta.date() - today).days,
+            buy_date=buy_date, sell_date=sell_date,
+            days_to_buy=(buy_date - today).days,
+            days_to_sell=(sell_date - today).days,
+            interval_seconds=interval
+        )
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
+
+
+# Header with dashboard settings
