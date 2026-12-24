@@ -31,7 +31,8 @@ const navGroups = [
   { label: "Indicators", links: [["technical", "Technical"], ["support-resistance", "Support & resistance"], ["network", "Network & holders"]] },
   { label: "Planning", links: [["forecast", "Cycle forecast"], ["exit", "Exit strategy"]] }
 ] as const;
-const pages = navGroups.flatMap((group) => group.links);
+type NavigationPage = readonly [key: string, label: string];
+const pages: NavigationPage[] = navGroups.flatMap((group) => group.links as readonly NavigationPage[]);
 
 function App() {
   const [range, setRange] = useState("all");
@@ -403,7 +404,7 @@ function ExitPlanner({ spot }: { spot: number }) {
     const total = weights.slice(0, active).reduce((sum, item) => sum + item, 0);
     const shares = levels.map((_, index) => index < first ? null : weights[index-first] / total * 100);
     const values = shares.map((share, index) => share === null ? "—" : display === "%" ? `${share.toFixed(0)}%` : `$${(btc * share / 100 * priceRows[index].selected).toLocaleString(undefined, { maximumFractionDigits: 0 })}`);
-    return { name, values, total: display === "%" ? "100%" : `$${shares.reduce((sum, share, i) => sum + (share ?? 0) * btc / 100 * priceRows[i].selected, 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}` };
+    return { name, values, total: display === "%" ? "100%" : `$${shares.reduce<number>((sum, share, i) => sum + (share ?? 0) * btc / 100 * priceRows[i].selected, 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}` };
   });
   return <section className="planner-panel"><div className="section-heading"><div><h2>Staged BTC take-profit planner</h2><p>Set your assumptions. Risk prices use historical trigger references where available.</p></div></div>
     <div className="planner-inputs"><label>BTC amount<input type="number" min="0" step="0.1" value={btc} onChange={(e) => setBtc(Math.max(0, Number(e.target.value)))} /></label><label>Price basis<select value={mode} onChange={(e) => setMode(e.target.value)}><option>Use Projected</option><option>Use Current</option></select></label><label>Projected peak price<input type="number" min="0" step="1000" value={peak} onChange={(e) => setPeak(Math.max(0, Number(e.target.value)))} /></label><label>Risk band position<select value={position} onChange={(e) => setPosition(e.target.value)}><option>Beginning</option><option>Middle</option><option>Top</option></select></label><label>Distribution<select value={strategy} onChange={(e) => setStrategy(e.target.value)}><option>Constant</option><option>Linear</option><option>Exponential</option></select></label><label>Display values<select value={display} onChange={(e) => setDisplay(e.target.value)}><option>%</option><option>$</option></select></label></div>
